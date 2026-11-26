@@ -338,7 +338,7 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
     // the queue, without starting the CLI, and not counted as a
     // circuit-breaker failure.
     const usageLimit = INFERENCE_PATHS.has(path) ? await quota.refreshLimit(ctx.workingDir) : null;
-    if (usageLimit) {
+    if (usageLimit && !usageLimit.modelFamily) {
       sendUsageLimitError(res, format, usageLimit);
       logResponse(requestId, req.method!, path, 429, Date.now() - startTime);
       return;
@@ -373,6 +373,19 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
       );
       logResponse(requestId, req.method!, path, status, Date.now() - startTime);
       return;
+    }
+
+    if (usageLimit?.modelFamily === "fable") {
+      const native = path === "/api/run" || path === "/api/stream";
+      const model = native ? (parsed.body.options as Record<string, unknown> | undefined)?.model : parsed.body.model;
+      // A reused session can have a different model from the request body.
+      const sessionId = req.headers["x-session-id"] || parsed.body.session_id;
+      if (!(typeof sessionId === "string" && apiSessions.get(sessionId)?.session)
+        && typeof model === "string" && /^(?:claude-)?fable(?:-|\[|$)/i.test(model)) {
+        sendUsageLimitError(res, format, usageLimit);
+        logResponse(requestId, req.method!, path, 429, Date.now() - startTime);
+        return;
+      }
     }
 
     // Attach requestId and timing context for route handlers

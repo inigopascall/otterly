@@ -91,6 +91,7 @@ export interface UsageLimit {
   type: string;
   /** Seconds until the limit lifts, rounded up, at least 1: the Retry-After value. */
   retryAfterS: number;
+  modelFamily?: "fable";
 }
 
 /** Runs one claude CLI command, with stdin closed and Otterly's environment,
@@ -118,6 +119,7 @@ export class QuotaTracker {
   /** Set while the latest rate_limit_event is rejected: when the limit lifts
    *  (epoch ms) and the window that binds. */
   private limit: { until: number; type: string; generation: number } | null = null;
+  private fableLimit: { until: number; type: string } | null = null;
   /** Provenance generation of the latest valid rate_limit_event. */
   private eventGeneration = 0;
   /** The last good /usage result, mapped, and when it arrived. */
@@ -194,11 +196,14 @@ export class QuotaTracker {
    */
   usageLimit(): UsageLimit | null {
     const now = this.deps.now();
-    if (!this.limit || now >= this.limit.until) return null;
+    const global = this.limit && now < this.limit.until ? this.limit : null;
+    const limit = global ?? this.fableLimit;
+    if (!limit || now >= limit.until) return null;
     return {
-      until: this.limit.until,
-      type: this.limit.type,
-      retryAfterS: Math.max(1, Math.ceil((this.limit.until - now) / 1000)),
+      until: limit.until,
+      type: limit.type,
+      retryAfterS: Math.max(1, Math.ceil((limit.until - now) / 1000)),
+      ...(global ? {} : { modelFamily: "fable" as const }),
     };
   }
 
@@ -223,7 +228,8 @@ export class QuotaTracker {
 
   /** Refresh an active usage limit from /usage without reading auth status. */
   async refreshLimit(cwd?: string): Promise<UsageLimit | null> {
-    if (this.usageLimit()) {
+    const limit = this.usageLimit();
+    if (limit && !limit.modelFamily) {
       await this.maybeReadUsage(false, cwd).catch((err) => {
         this.liveError = `claude /usage failed: ${clip(errorMessage(err))}`;
       });
@@ -237,6 +243,7 @@ export class QuotaTracker {
     this.eventStatus = null;
     this.eventGeneration = 0;
     this.limit = null;
+    this.fableLimit = null;
     this.live = null;
     this.liveError = null;
     this.lastRunAt = null;
@@ -292,7 +299,13 @@ export class QuotaTracker {
     this.live = { body: parsed.body, at: this.deps.now() };
     this.liveError = null;
     this.noRunBefore = 0;
-    if (this.limit && this.deps.now() < this.limit.until && this.limit.generation === generation && (this.limit.type === "five_hour" || this.limit.type === "seven_day")) {
+    if (!this.limit || this.deps.now() >= this.limit.until || this.limit.generation !== generation) return;
+    if (this.limit.type === "seven_day_overage_included" && confirmsFableLimit(parsed.body, this.limit.until)) {
+      this.fableLimit = { until: this.limit.until, type: this.limit.type };
+      this.limit = null;
+      return;
+    }
+    if (this.limit.type === "five_hour" || this.limit.type === "seven_day") {
       const window = parsed.body[this.limit.type];
       if (isObject(window) && typeof window.utilization === "number" && Number.isFinite(window.utilization) && window.utilization >= 0 && window.utilization < 100) {
         this.limit = null;
@@ -412,6 +425,21 @@ export function parseUsageOutput(stdout: string): { body: Record<string, unknown
       ? `claude /usage printed no usage_report: ${clip(resultText)}`
       : "claude /usage printed no usage_report",
   };
+}
+
+/** Match the rejection to the exhausted Fable window, not the weekly total. */
+function confirmsFableLimit(body: Record<string, unknown>, until: number): boolean {
+  const weekly = objectField(body, "seven_day").utilization;
+  const session = objectField(body, "five_hour").utilization;
+  if (typeof weekly !== "number" || !(weekly >= 0 && weekly < 100)) return false;
+  if (typeof session === "number" && session >= 100) return false;
+  if (!Array.isArray(body.limits)) return false;
+  return body.limits.some((entry: unknown) => {
+    if (!isObject(entry) || entry.kind !== "weekly_scoped" || entry.is_active !== true || entry.percent !== 100) return false;
+    const scope = objectField(entry, "scope");
+    return scope.surface === null && objectField(scope, "model").display_name === "Fable"
+      && Math.floor(Date.parse(stringField(entry, "resets_at") ?? "") / 1000) === Math.floor(until / 1000);
+  });
 }
 
 function mapRateLimits(rateLimits: Record<string, unknown>): Record<string, unknown> {
