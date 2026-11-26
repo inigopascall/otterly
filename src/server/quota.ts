@@ -305,6 +305,11 @@ export class QuotaTracker {
       this.limit = null;
       return;
     }
+    // An overage rejection is moot once both subscription windows have room again.
+    if (this.limit.type === "overage") {
+      if (hasRoom(parsed.body.five_hour) && hasRoom(parsed.body.seven_day)) this.limit = null;
+      return;
+    }
     if (this.limit.type === "five_hour" || this.limit.type === "seven_day") {
       const window = parsed.body[this.limit.type];
       if (isObject(window) && typeof window.utilization === "number" && Number.isFinite(window.utilization) && window.utilization >= 0 && window.utilization < 100) {
@@ -425,6 +430,12 @@ export function parseUsageOutput(stdout: string): { body: Record<string, unknown
       ? `claude /usage printed no usage_report: ${clip(resultText)}`
       : "claude /usage printed no usage_report",
   };
+}
+
+/** A /usage window with a finite utilization of 0 <= n < 100. */
+function hasRoom(window: unknown): boolean {
+  return isObject(window) && typeof window.utilization === "number" && Number.isFinite(window.utilization)
+    && window.utilization >= 0 && window.utilization < 100;
 }
 
 /** Match the rejection to the exhausted Fable window, not the weekly total. */
