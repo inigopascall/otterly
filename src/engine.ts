@@ -1574,6 +1574,8 @@ export class ClaudeEngine {
             terminalReason: typeof raw.terminal_reason === "string" ? raw.terminal_reason : "",
             text: text.slice(0, 500),
           });
+          // A Fable request refused for spent extra usage holds Fable on this account.
+          if (apiStatus === 429) quota.recordRefusal(opts.model, text);
           if (opts.structured429ForOpenAI === true && apiStatus === 429) {
             const failure = new CliUsageLimitError(text);
             abortController.abort(failure);

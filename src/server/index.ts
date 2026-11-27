@@ -18,7 +18,7 @@ import { buildModelsList } from "./openai-compat.js";
 import { buildOllamaTags, OLLAMA_COMPAT_VERSION } from "./ollama-compat.js";
 import { handleStatus, handleRun, handleStream, PKG_VERSION, type ParsedRequest, type ServerContext } from "./routes-native.js";
 import { metrics } from "./metrics.js";
-import { quota, type UsageLimit } from "./quota.js";
+import { quota, isFableModel, type UsageLimit } from "./quota.js";
 import { attachWsHandler } from "./ws-handler.js";
 import { apiSessions } from "./session-store.js";
 import { RequestQueue, QueueFullError, QueueTimeoutError } from "./request-queue.js";
@@ -381,7 +381,7 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
       // A reused session can have a different model from the request body.
       const sessionId = req.headers["x-session-id"] || parsed.body.session_id;
       if (!(typeof sessionId === "string" && apiSessions.get(sessionId)?.session)
-        && typeof model === "string" && /^(?:claude-)?fable(?:-|\[|$)/i.test(model)) {
+        && isFableModel(model)) {
         sendUsageLimitError(res, format, usageLimit);
         logResponse(requestId, req.method!, path, 429, Date.now() - startTime);
         return;

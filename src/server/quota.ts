@@ -31,6 +31,16 @@ export const ACCOUNT_REUSE_MS = 30 * 60 * 1000;
 export const AUTH_TIMEOUT_MS = 30 * 1000;
 /** A usage limit whose rate_limit_event gives no resetsAt lasts this long. */
 export const LIMIT_HOLD_MS = 5 * 60 * 1000;
+/** A Fable request refused for spent extra usage holds Fable for this long,
+ *  unless /usage shows extra usage with room again first. */
+export const SPEND_LIMIT_HOLD_MS = 60 * 60 * 1000;
+/** The CLI's wording when extra usage (the spend limit) is used up. */
+const SPEND_LIMIT_TEXT = /spend limit|usage-credits|out of extra usage|out of credits/i;
+
+/** Whether a model id names a Fable model, e.g. claude-fable-5-2 or fable. */
+export function isFableModel(model: unknown): boolean {
+  return typeof model === "string" && /^(?:claude-)?fable(?:-|\[|$)/i.test(model);
+}
 
 /** The windows of the response that a rate_limit_event can update. */
 const EVENT_WINDOWS = ["five_hour", "seven_day"];
@@ -119,7 +129,9 @@ export class QuotaTracker {
   /** Set while the latest rate_limit_event is rejected: when the limit lifts
    *  (epoch ms) and the window that binds. */
   private limit: { until: number; type: string; generation: number } | null = null;
-  private fableLimit: { until: number; type: string } | null = null;
+  /** A hold on Fable requests only: when it lifts, the window or refusal
+   *  behind it, and when it started (epoch ms). */
+  private fableLimit: { until: number; type: string; since: number } | null = null;
   /** Provenance generation of the latest valid rate_limit_event. */
   private eventGeneration = 0;
   /** The last good /usage result, mapped, and when it arrived. */
@@ -229,12 +241,26 @@ export class QuotaTracker {
   /** Refresh an active usage limit from /usage without reading auth status. */
   async refreshLimit(cwd?: string): Promise<UsageLimit | null> {
     const limit = this.usageLimit();
-    if (limit && !limit.modelFamily) {
+    if (limit && (!limit.modelFamily || limit.type === "spend_limit")) {
       await this.maybeReadUsage(false, cwd).catch((err) => {
         this.liveError = `claude /usage failed: ${clip(errorMessage(err))}`;
       });
     }
     return this.usageLimit();
+  }
+
+  /**
+   * A CLI run answered with API error 429. When the request was for Fable and
+   * the CLI says extra usage (the spend limit) is used up, hold Fable requests
+   * for SPEND_LIMIT_HOLD_MS, so that they are answered with HTTP 429 before a
+   * stream opens and the router sends them to another account. Other models
+   * are unaffected. Never throws.
+   */
+  recordRefusal(model: unknown, text: string): void {
+    if (!isFableModel(model) || !SPEND_LIMIT_TEXT.test(text)) return;
+    const now = this.deps.now();
+    const until = Math.max(now + SPEND_LIMIT_HOLD_MS, this.fableLimit?.until ?? 0);
+    this.fableLimit = { until, type: "spend_limit", since: now };
   }
 
   /** Forget every figure, hold and account. For tests. */
@@ -279,6 +305,7 @@ export class QuotaTracker {
 
   /** One run of `claude -p /usage`, or the reason none was made. */
   private async readUsage(cwd: string | undefined, generation: number): Promise<void> {
+    const startedAt = this.deps.now();
     const cli = this.deps.findCli();
     if (!cli) {
       this.fail("claude CLI not found on PATH");
@@ -299,9 +326,14 @@ export class QuotaTracker {
     this.live = { body: parsed.body, at: this.deps.now() };
     this.liveError = null;
     this.noRunBefore = 0;
+    // A spend-limit hold on Fable lifts once a /usage run that started after
+    // it shows extra usage with room again.
+    if (this.fableLimit?.type === "spend_limit" && startedAt > this.fableLimit.since && extraUsageHasRoom(parsed.body.extra_usage)) {
+      this.fableLimit = null;
+    }
     if (!this.limit || this.deps.now() >= this.limit.until || this.limit.generation !== generation) return;
     if (this.limit.type === "seven_day_overage_included" && confirmsFableLimit(parsed.body, this.limit.until)) {
-      this.fableLimit = { until: this.limit.until, type: this.limit.type };
+      this.fableLimit = { until: this.limit.until, type: this.limit.type, since: this.deps.now() };
       this.limit = null;
       return;
     }
@@ -436,6 +468,11 @@ export function parseUsageOutput(stdout: string): { body: Record<string, unknown
 function hasRoom(window: unknown): boolean {
   return isObject(window) && typeof window.utilization === "number" && Number.isFinite(window.utilization)
     && window.utilization >= 0 && window.utilization < 100;
+}
+
+/** Extra usage that is enabled and below its monthly limit. */
+function extraUsageHasRoom(extra: unknown): boolean {
+  return isObject(extra) && extra.is_enabled === true && hasRoom(extra);
 }
 
 /** Match the rejection to the exhausted Fable window, not the weekly total. */
