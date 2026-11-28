@@ -1,6 +1,6 @@
 ---
-verified: 2026-10-23
-verified_by: workdonkey
+verified: 2026-11-28
+verified_by: workhorse
 ---
 
 # Otterly: Architecture
@@ -230,7 +230,8 @@ locates a missing opening section at a specific stage.
 
 Diagnostic lines carry prompt and response excerpts, so they are written to
 `<dir>/otterly.log` and nowhere else. The server's own console keeps showing
-only `request_start` / `request_end` and genuine errors.
+`request_start` / `request_end`, `request_fingerprint`, `cli_progress` and
+the warn and error lines of §9–§11, but not the diagnostics.
 
 Set `OTTERLY_LOG_VERBOSE=1` to mirror diagnostics to the console as well.
 Without either variable set, diagnostics are not produced at all.
@@ -249,7 +250,8 @@ Log messages worth grepping: `run_text_sources`, `cli_spawn`, `cli_stdout`,
 `fingerprint` for a request and its retries; `request_fingerprint` also carries
 the `attempt` number. `cli_api_error` records an API failure reported by the
 CLI (overload, rate limit, safeguard refusal) with its `apiErrorStatus` and the
-CLI text. For an exact `result.is_error === true` and
+CLI text. A 429 whose text names the spend limit also starts the Fable
+spend-limit hold (§12). For an exact `result.is_error === true` and
 `api_error_status === 429`, structured-429 recovery applies to the OpenAI HTTP
 route: non-streamed requests get HTTP 429 and streamed requests are dropped to
 trigger one retry (§11) regardless of the result wording; other status handling is
@@ -283,11 +285,15 @@ Override either, in seconds:
 environment variable. The startup banner prints the values in force on its
 `Timeouts` line.
 
-When a run is stopped, the client gets an answer:
+When a run is stopped, the client gets an answer — on `/v1/chat/completions`:
 
 - non-streamed: HTTP **504** with `"type":"timeout_error"`;
 - streamed, hard cap: an error chunk with `"code":504`, then `data: [DONE]`;
 - streamed, idle limit: the connection is dropped, which the client retries (§11).
+
+On the native and Ollama routes a stopped run ends without a timeout body:
+`/api/run` answers 499 `Request aborted` when its deadline fired, and
+`/api/stream` and the Ollama routes just end the response.
 
 The error message says which limit was hit. The console shows
 `request_timeout`. Timeouts do not trip the circuit breaker.
@@ -452,25 +458,53 @@ remains `/api/quota`-only.
   success.
 
 **At the usage limit.** A `rate_limit_event` with `status: "rejected"` means
-the account is at its usage limit. The limit lasts until that event's
+the account is at its usage limit. The hold lasts until that event's
 `resetsAt`, or for 5 minutes after it when it has none (`LIMIT_HOLD_MS`). A
 later event with any other status ends it at once, and a restart starts
-without one (`usageLimit()` in `server/quota.ts`). A fresh successful `/usage`
-result clears the limit only when the rejected event's binding window (five_hour or seven_day) has a finite utilization value with 0 <= n < 100; unknown/missing/invalid remain blocked.
-An in-flight probe that began before a newer rejected event
-cannot clear that newer limit. Probes run before a blocked-inference 429 after
-auth.
+without one (`usageLimit()` in `server/quota.ts`). What a fresh successful
+`/usage` result does with a rejected event depends on its `rateLimitType`:
 
-While it lasts, every POST to `/v1/chat/completions`, `/api/run`,
-`/api/stream`, `/api/chat` and `/api/generate` that passes auth first checks via a due
-`/usage` probe; if it still remains limited, it responds with HTTP 429 before
-the inbound rate limiter, the circuit breaker and the queue
-(`INFERENCE_PATHS` in `server/index.ts`). The `/usage` CLI may start, but no
-model/inference CLI run starts while still blocked, and the answer is not a
-circuit-breaker failure. It is HTTP 429 with `Retry-After` set to the seconds
-until the limit lifts, rounded up and at least 1, and the message `Claude usage
-limit reached (<rateLimitType>); resets at <ISO-8601>.`, with `unknown` when the
-event names no window. `/v1/chat/completions` carries the message as
+- `five_hour` / `seven_day`: cleared when that window reports a finite
+  utilization with 0 <= n < 100; unknown, missing or invalid values remain
+  blocked.
+- `seven_day_overage_included`: narrowed to Fable when the report shows the
+  weekly window with room, no exhausted session window, and the matching
+  exhausted Fable window: an active `weekly_scoped` limit whose model display
+  name is Fable, at 100%, with the same reset time to the second. The narrowed
+  hold keeps the event's reset time.
+- `overage`: the extra-usage rejection, which binds no plan window. Cleared
+  when both subscription windows have room.
+
+An in-flight probe that began before a newer rejected event cannot clear that
+newer limit.
+
+**Fable-scoped holds.** Two holds bind Fable requests only (`fableLimit` in
+`server/quota.ts`): the narrowed `seven_day_overage_included` hold above,
+which lasts until its reset, and the spend-limit hold that `recordRefusal`
+(`server/quota.ts`, called from `engine.ts` when the 429 is logged) starts
+when a Fable request's CLI run answers with API error 429 and the spend-limit
+wording (`SPEND_LIMIT_HOLD_MS`, one hour). The spend-limit
+hold lifts early when a `/usage` run that began after it shows `extra_usage`
+enabled and below its limit. An allowed `rate_limit_event` ends neither: only
+its own expiry lifts the narrowed hold, and only the extra-usage room or the
+hour lifts the spend-limit hold.
+
+**The inference gate.** After auth, before the inbound rate limiter, circuit
+breaker and queue, an account-wide hold answers every request with HTTP 429.
+A Fable-scoped hold is checked after the body is parsed and answers only a
+request whose model is explicitly Fable (`isFableModel`): a request that
+omits the model, names another model, or reuses a live session runs, and
+Claude's own answer decides. Because a streamed reply's headers have already
+gone out by the time a mid-run refusal happens, the first Fable request after
+the extra usage ran out still fails on the account; the hold catches every
+later one. While a spend-limit hold is active the gate also probes `/usage`
+(never more than once per `USAGE_MIN_INTERVAL_MS`), so the request that
+carries the probe waits for it. The gate answers HTTP 429 without starting a
+model run or counting a circuit-breaker failure, with `Retry-After` set to
+the seconds until the hold lifts, rounded up and at least 1, and the message
+`Claude usage limit reached (<type>); resets at <ISO-8601>.` — `<type>` is
+the event's `rateLimitType`, `unknown` when it names none, `spend_limit` for
+the refusal hold. `/v1/chat/completions` carries the message as
 `{"error":{"message":…,"type":"rate_limit_error","code":429}}`, the other
 four paths as `{"error":…}`. `/ws` is unaffected.
 
@@ -490,7 +524,7 @@ reply text.
 request whose `tools` are functions with unique names matching
 `^[A-Za-z0-9_-]{1,56}$`, and whose `tool_choice` is unset or `auto`. Every
 other request takes the text-instruction path, unchanged; with the switch on, a
-diag line `native_tools_fallback` gives the reason. `Session` and `/ws` never
+diag line `native_tools_fallback` gives the reason for a request that offers tools. `Session` and `/ws` never
 use the mode.
 
 **What the CLI gets** (`handleNativeToolStream` in `routes-openai.ts`):
@@ -680,8 +714,8 @@ grep -F -c 'run: (argv, o) => spawnWithAbort(argv, { cwd: o.cwd, timeoutMs: o.ti
 grep -F -c 'const LIMIT_WINDOWS = new Map([["session", "five_hour"], ["weekly_all", "seven_day"]]);' src/server/quota.ts # 1
 grep -F -c 'organization: stringField(value, "orgName"),' src/server/quota.ts    # 1
 grep -F -c 'async refreshLimit(cwd?: string): Promise<UsageLimit | null>' src/server/quota.ts # 1
-grep -F -c 'this.limit.generation === generation' src/server/quota.ts             # 1
-grep -F -c 'Number.isFinite(window.utilization)' src/server/quota.ts             # 1
+grep -F -c 'this.limit.generation !== generation' src/server/quota.ts             # 1
+grep -F -c 'Number.isFinite(window.utilization)' src/server/quota.ts             # 2
 grep -F -c 'Math.round(fraction * 10_000) / 100' src/server/quota.ts             # 1
 grep -F -c 'const EVENT_WINDOWS = ["five_hour", "seven_day"];' src/server/quota.ts # 1
 grep -F -c 'if (!recorded || (this.live && recorded.at <= this.live.at)) continue;' src/server/quota.ts # 1
@@ -705,8 +739,16 @@ grep -F -c 'private limit: { until: number; type: string; generation: number } |
 grep -F -c 'if (this.eventStatus === "rejected") {' src/server/quota.ts          # 1
 grep -F -c 'resetsAt * 1000 : at + LIMIT_HOLD_MS,' src/server/quota.ts           # 1
 grep -F -c 'type: stringField(info, "rateLimitType") ?? "unknown",' src/server/quota.ts # 1
-grep -F -c 'retryAfterS: Math.max(1, Math.ceil((this.limit.until - now) / 1000)),' src/server/quota.ts # 1
+grep -F -c 'retryAfterS: Math.max(1, Math.ceil((limit.until - now) / 1000)),' src/server/quota.ts # 1
 grep -F -c 'limited_until: limit ? isoFromEpoch(limit.until, 1) : null,' src/server/quota.ts # 1
+grep -F -c 'export const SPEND_LIMIT_HOLD_MS = 60 * 60 * 1000;' src/server/quota.ts # 1
+grep -F -c 'export function isFableModel(model: unknown): boolean {' src/server/quota.ts # 1
+grep -F -c 'recordRefusal(model: unknown, text: string): void {' src/server/quota.ts # 1
+grep -F -c 'extraUsageHasRoom(parsed.body.extra_usage)' src/server/quota.ts # 1
+grep -F -c 'if (apiStatus === 429) quota.recordRefusal(opts.model, text);' src/engine.ts # 1
+grep -F -c 'if (usageLimit && !usageLimit.modelFamily) {' src/server/index.ts # 1
+grep -F -c 'if (usageLimit?.modelFamily === "fable") {' src/server/index.ts # 1
+grep -F -c '&& isFableModel(model)) {' src/server/index.ts # 1
 grep -F -c 'const INFERENCE_PATHS = new Set(["/v1/chat/completions", "/api/run", "/api/stream", "/api/chat", "/api/generate"]);' src/server/index.ts # 1
 grep -F -c 'Claude usage limit reached (${limit.type}); resets at ${new Date(limit.until).toISOString()}.' src/server/index.ts # 1
 grep -F -c '"Retry-After": String(limit.retryAfterS)' src/server/index.ts         # 1
