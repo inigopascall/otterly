@@ -480,14 +480,13 @@ newer limit.
 
 **Fable-scoped holds.** Two holds bind Fable requests only (`fableLimit` in
 `server/quota.ts`): the narrowed `seven_day_overage_included` hold above,
-which lasts until its reset, and the spend-limit hold that `recordRefusal`
+which lasts until its reset or until a later `/usage` run shows the Fable
+window below 100%, and the spend-limit hold that `recordRefusal`
 (`server/quota.ts`, called from `engine.ts` when the 429 is logged) starts
 when a Fable request's CLI run answers with API error 429 and the spend-limit
 wording (`SPEND_LIMIT_HOLD_MS`, one hour). The spend-limit
 hold lifts early when a `/usage` run that began after it shows `extra_usage`
-enabled and below its limit. An allowed `rate_limit_event` ends neither: only
-its own expiry lifts the narrowed hold, and only the extra-usage room or the
-hour lifts the spend-limit hold.
+enabled and below its limit. An allowed `rate_limit_event` ends neither.
 
 **The inference gate.** After auth, before the inbound rate limiter, circuit
 breaker and queue, an account-wide hold answers every request with HTTP 429.
@@ -497,7 +496,7 @@ omits the model, names another model, or reuses a live session runs, and
 Claude's own answer decides. Because a streamed reply's headers have already
 gone out by the time a mid-run refusal happens, the first Fable request after
 the extra usage ran out still fails on the account; the hold catches every
-later one. While a spend-limit hold is active the gate also probes `/usage`
+later one. While any hold is active the gate also probes `/usage`
 (never more than once per `USAGE_MIN_INTERVAL_MS`), so the request that
 carries the probe waits for it. The gate answers HTTP 429 without starting a
 model run or counting a circuit-breaker failure, with `Retry-After` set to

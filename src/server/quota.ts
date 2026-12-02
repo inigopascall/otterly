@@ -241,7 +241,7 @@ export class QuotaTracker {
   /** Refresh an active usage limit from /usage without reading auth status. */
   async refreshLimit(cwd?: string): Promise<UsageLimit | null> {
     const limit = this.usageLimit();
-    if (limit && (!limit.modelFamily || limit.type === "spend_limit")) {
+    if (limit) {
       await this.maybeReadUsage(false, cwd).catch((err) => {
         this.liveError = `claude /usage failed: ${clip(errorMessage(err))}`;
       });
@@ -329,6 +329,11 @@ export class QuotaTracker {
     // A spend-limit hold on Fable lifts once a /usage run that started after
     // it shows extra usage with room again.
     if (this.fableLimit?.type === "spend_limit" && startedAt > this.fableLimit.since && extraUsageHasRoom(parsed.body.extra_usage)) {
+      this.fableLimit = null;
+    }
+    // A narrowed Fable hold lifts once a later /usage run shows the Fable
+    // window with room again.
+    if (this.fableLimit?.type === "seven_day_overage_included" && startedAt > this.fableLimit.since && fableWindowHasRoom(parsed.body)) {
       this.fableLimit = null;
     }
     if (!this.limit || this.deps.now() >= this.limit.until || this.limit.generation !== generation) return;
@@ -473,6 +478,17 @@ function hasRoom(window: unknown): boolean {
 /** Extra usage that is enabled and below its monthly limit. */
 function extraUsageHasRoom(extra: unknown): boolean {
   return isObject(extra) && extra.is_enabled === true && hasRoom(extra);
+}
+
+/** The report's Fable weekly_scoped window is below 100%. */
+function fableWindowHasRoom(body: Record<string, unknown>): boolean {
+  if (!Array.isArray(body.limits)) return false;
+  return body.limits.some((entry: unknown) => {
+    if (!isObject(entry) || entry.kind !== "weekly_scoped") return false;
+    if (objectField(objectField(entry, "scope"), "model").display_name !== "Fable") return false;
+    const p = entry.percent;
+    return typeof p === "number" && Number.isFinite(p) && p >= 0 && p < 100;
+  });
 }
 
 /** Match the rejection to the exhausted Fable window, not the weekly total. */
