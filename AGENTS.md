@@ -244,7 +244,8 @@ Log messages worth grepping: `run_text_sources`, `cli_spawn`, `cli_stdout`,
 `response_text`, `cli_timing`, `cli_terminated`, `request_timeout`,
 `response_unsettled`, `cli_progress`, `stream_dropped_for_retry`,
 `tool_call_repaired`, `request_fingerprint`, `cli_api_error`,
-`retry_cap_reached`, `request_refused_after_failures`.
+`retry_cap_reached`, `request_refused_after_failures`,
+`native_classifier_refusal`.
 
 `request_fingerprint` and `stream_dropped_for_retry` carry the same 12-character
 `fingerprint` for a request and its retries; `request_fingerprint` also carries
@@ -363,7 +364,9 @@ discard the partial reply; they do not retry an HTTP error, an in-stream
 error, or a stream that ends with `finish_reason: "length"`. Otterly therefore
 drops the connection for an unparseable or unconfirmed tool call, a native
 tool call, the idle limit and an exact structured 429 CLI result, and sends an
-in-stream error for everything else. The retry's reasoning opens with a notice
+in-stream error for everything else. A native reply stopped by the safety
+classifier is dropped too, except on the last permitted attempt, when it ends
+normally with a note (§13). The retry's reasoning opens with a notice
 such as `⚠️ Otterly: the previous attempt … (attempt 2)`; the console shows
 `stream_dropped_for_retry`.
 
@@ -601,6 +604,23 @@ with usage (`native_output_limit`). The `turn_stop` event carries the
 `message_delta` usage and the names of calls left unfinished
 (`NativeTurnReader`).
 
+**A reply stopped by the safety classifier** (`stop_reason` `refusal`):
+Anthropic documents `refusal` as the stop reason its safety classifiers return.
+A model that declines in its own words writes an ordinary reply and is not
+affected. After a refusal the CLI sends a second API request of its own,
+telling the model its reply was stopped, and that second message would trip the
+one-message rule (`NATIVE_TURN_UNEXPECTED`). So, as for `max_tokens`, the route
+stops reading at the `turn_stop`, which stops the CLI so that its follow-up
+reply is never read, and discards every call of the turn, finished or not.
+Unlike `max_tokens`, a refusal is retried, because it is not deterministic: a
+fresh sample of the same request can pass. On the first attempt the stream is
+dropped for the client's retry (§11). On the last permitted attempt the reply
+ends with `finish_reason: "stop"` and a note in `content`
+(`classifierRefusalNote` in `routes-openai.ts`), not an error, so that a client
+that keeps the reply in its history, as AiderDesk does, shows the model why;
+it can then change approach, e.g. write large files in parts. Each refusal logs
+`native_classifier_refusal`.
+
 **Traces** gain `native-tool-calls.json` (each call's raw and resolved name,
 arguments and fixes) and `native-mcp.log.ndjson` (the placeholder's log).
 Log messages: `native_tool_calls`, `native_tool_turn_exit`,
@@ -608,7 +628,7 @@ Log messages: `native_tool_calls`, `native_tool_turn_exit`,
 `native_tool_call_reached_server`, `native_tool_isolation_failed`,
 `native_tool_isolation_violation`, `native_tool_inventory_mismatch`,
 `native_turn_api_retry`, `native_turn_retried`, `native_turn_unexpected`,
-`native_output_limit`.
+`native_output_limit`, `native_classifier_refusal`.
 
 **Tests:** `tests/native-tools.test.ts`, `tests/engine-native-tools.test.ts`
 and `tests/server/native-tools-route.test.ts`; in the CLI suite,

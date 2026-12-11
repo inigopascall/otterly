@@ -757,3 +757,92 @@ describe("C5 a non-streamed request whose identical request failed twice", () =>
     expect(state.seen).toHaveLength(0);
   });
 });
+
+
+const refused = (usage: Record<string, unknown> = { output_tokens: 50 }, unfinishedCalls: string[] = []) => ({ type: "turn_stop", stopReason: "refusal", usage, unfinishedCalls });
+const NOTE_START = "⚠️ Otterly: Anthropic's safety classifier stopped Claude's reply.";
+
+describe("F1 a reply stopped by Anthropic's safety classifier", () => {
+  it("drops the stream on the first refusal, sends no tool call or finish_reason, and reads nothing after the stop", async () => {
+    let afterStop = false;
+    state.script = async function* (_p: unknown, options: any) {
+      noteDir(options);
+      yield call(0, "mcp__c__get_weather", '{"city":"Rome"}');
+      yield refused();
+      afterStop = true;
+      yield call(1, "mcp__c__read_files", '{"paths": ["/a"]}');
+      yield result();
+    };
+    const r = await postStream(nativeBase, body("F1 first"));
+    expectDropped(r);
+    expect(r.chunks.some(isTool)).toBe(false);
+    expect(r.chunks.some((c) => c.choices?.[0]?.finish_reason)).toBe(false);
+    expect(afterStop).toBe(false);
+    expect(await gone(lastDir)).toBe(true);
+  });
+
+  it("ends the identical second request with stop and the note, with no tool call", async () => {
+    state.script = seq([call(0, "mcp__c__get_weather", '{"city":"Rome"}'), refused(), result()]);
+    const b = body("F1 second");
+    expectDropped(await postStream(nativeBase, b));
+    const second = await postStream(nativeBase, b);
+    expect(second.status).toBe(200);
+    expect(second.done).toBe(true);
+    expect(second.complete).toBe(true);
+    expect(second.chunks.some(isTool)).toBe(false);
+    expect(second.chunks.some((c) => c.error)).toBe(false);
+    const content = contentOf(second.chunks).join("");
+    expect(content.startsWith(NOTE_START)).toBe(true);
+    expect(content).toContain("Anthropic's safety classifier stopped Claude's reply");
+    expect(content).toContain("nothing was run");
+    expect(content).toContain("Otterly did not retry it again");
+    expect(second.chunks.at(-1).choices[0].finish_reason).toBe("stop");
+  });
+
+  it("discards the calls finished before the refusal and names them in the note without the mcp__c__ prefix", async () => {
+    state.script = seq([
+      call(0, "mcp__c__get_weather", '{"city":"Rome"}'),
+      call(1, "mcp__c__read_files", '{"paths": ["/a"]}'),
+      refused(),
+      result(),
+    ]);
+    const b = body("F1 named");
+    expectDropped(await postStream(nativeBase, b));
+    const second = await postStream(nativeBase, b);
+    expect(second.done).toBe(true);
+    expect(second.chunks.some(isTool)).toBe(false);
+    const content = contentOf(second.chunks).join("");
+    expect(content).toContain("get_weather");
+    expect(content).toContain("read_files");
+    expect(content).not.toContain("mcp__c__");
+    expect(second.chunks.at(-1).choices[0].finish_reason).toBe("stop");
+  });
+
+  it("puts the note after reply text already sent, separated by a blank line", async () => {
+    state.script = seq([{ type: "text_delta", delta: "Checking." }, call(0, "mcp__c__get_weather", '{"city":"Rome"}'), refused(), result()]);
+    const b = body("F1 after text");
+    expectDropped(await postStream(nativeBase, b));
+    const second = await postStream(nativeBase, b);
+    expect(second.done).toBe(true);
+    expect(contentOf(second.chunks).join("")).toContain(`Checking.\n\n${NOTE_START}`);
+    expect(second.chunks.at(-1).choices[0].finish_reason).toBe("stop");
+  });
+
+  // tool_use ending with tool_calls and end_turn text ending with stop are already covered by R14;
+  // these two add the check that no classifier note is sent.
+  it("leaves tool_use ending with tool_calls and no classifier note", async () => {
+    state.script = seq([call(0, "mcp__c__get_weather", '{"city":"Rome"}'), stop("tool_use"), result()]);
+    const r = await postStream(nativeBase, body("F1 tool_use"));
+    expect(r.done).toBe(true);
+    expect(contentOf(r.chunks).join("")).not.toContain("safety classifier");
+    expect(r.chunks.at(-1).choices[0].finish_reason).toBe("tool_calls");
+  });
+
+  it("leaves end_turn text ending with stop and no classifier note", async () => {
+    state.script = seq([{ type: "text_delta", delta: "Rome is sunny." }, stop("end_turn"), result("Rome is sunny.")]);
+    const r = await postStream(nativeBase, body("F1 end_turn"));
+    expect(r.done).toBe(true);
+    expect(contentOf(r.chunks).join("")).toBe("Rome is sunny.");
+    expect(r.chunks.at(-1).choices[0].finish_reason).toBe("stop");
+  });
+});

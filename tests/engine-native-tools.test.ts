@@ -409,3 +409,48 @@ describe("O1 a reply cut off at its output limit", () => {
     expect(events.some((e) => e.type === "error")).toBe(false);
   });
 });
+
+
+// A reply stopped by the safety classifier, in the shape of a real run: two
+// finished calls (each denied), message_delta refusal, message_stop, then the
+// CLI's own follow-up lines and a second message_start.
+const refusalLines = (): Line[] => {
+  const lines: Line[] = [init(), messageStart()];
+  [["toolu_1", "mcp__c__read_files"], ["toolu_2", "mcp__c__run_task"]].forEach(([id, name], k) => {
+    lines.push(
+      toolStart(k, id, name),
+      jsonDelta(k, '{"paths": ["/a"]}'),
+      assistantToolUse(id, name, { paths: ["/a"] }),
+      { type: "system", subtype: "permission_denied", tool_name: name, tool_use_id: id, session_id: "session-1" },
+      blockStop(k),
+      toolResult(id, true),
+    );
+  });
+  lines.push(
+    messageDelta("refusal"),
+    messageStop(),
+    { type: "rate_limit_event", rate_limit_info: { status: "allowed" } },
+    { type: "system", subtype: "informational", content: "Your response above was stopped by a safety classifier.", session_id: "session-1" },
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "Your response above was stopped by a safety classifier…" }] }, parent_tool_use_id: null, session_id: "session-1" },
+    { type: "system", subtype: "status", status: "requesting", session_id: "session-1" },
+    messageStart(),
+  );
+  return lines;
+};
+
+describe("O2 a reply stopped by the safety classifier", () => {
+  it("yields the two calls, then turn_stop refusal before the CLI's second message, and nothing throws when the consumer stops there", async () => {
+    const events: AgentEvent[] = [];
+    for await (const e of new ClaudeEngine({}, queryOf(refusalLines())).stream("p", NATIVE)) {
+      events.push(e);
+      if (e.type === "turn_stop" && e.stopReason === "refusal") break;
+    }
+    expect(callsOf(events).map((c) => c.id)).toEqual(["toolu_1", "toolu_2"]);
+    expect(events.at(-1)).toEqual({ type: "turn_stop", stopReason: "refusal", usage: { output_tokens: 99 }, unfinishedCalls: [] });
+    expect(events.some((e) => e.type === "error")).toBe(false);
+  });
+
+  it("rejects the CLI's second message with NATIVE_TURN_UNEXPECTED when the consumer reads on", async () => {
+    await expectAborted(refusalLines(), "NATIVE_TURN_UNEXPECTED");
+  });
+});

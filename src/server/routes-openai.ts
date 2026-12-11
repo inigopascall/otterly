@@ -135,12 +135,7 @@ function outputLimitNote(calls: string[], textSent: boolean, outputTokens?: numb
     : ` (${tokenCount(outputTokens)} output tokens, ${tokenCount(thinkingTokens)} of them thinking)`;
   let lost: string;
   if (calls.length > 0) {
-    const counts = new Map<string, number>();
-    for (const name of calls) {
-      const short = name.startsWith(NATIVE_TOOL_PREFIX) ? name.slice(NATIVE_TOOL_PREFIX.length) : name;
-      counts.set(short, (counts.get(short) ?? 0) + 1);
-    }
-    const list = [...counts].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(", ");
+    const list = callList(calls);
     lost = calls.length === 1
       ? `The tool call it was writing (${list}) was discarded, and nothing was run.`
       : `The ${calls.length} tool calls it was writing (${list}) were discarded, and nothing was run.`;
@@ -152,6 +147,38 @@ function outputLimitNote(calls: string[], textSent: boolean, outputTokens?: numb
   return `${textSent ? "\n\n" : ""}⚠️ Otterly: Claude's reply reached its output limit${figures} and was stopped there. ${lost} ` +
     "Otterly did not retry it, because the same request would stop the same way. " +
     "Ask for the work in smaller steps, or lower the reasoning effort.";
+}
+
+/** Tool-call names as the client knows them, counted, e.g. "file_write ×2, grep". */
+function callList(calls: string[]): string {
+  const counts = new Map<string, number>();
+  for (const name of calls) {
+    const short = name.startsWith(NATIVE_TOOL_PREFIX) ? name.slice(NATIVE_TOOL_PREFIX.length) : name;
+    counts.set(short, (counts.get(short) ?? 0) + 1);
+  }
+  return [...counts].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(", ");
+}
+
+/** Why a native reply stopped by Anthropic's safety classifier is dropped for a retry. */
+export const CLASSIFIER_REFUSAL_REASON = "was stopped by Anthropic's safety classifier (stop_reason refusal)";
+
+/**
+ * The note that ends a native reply stopped by Anthropic's safety classifier
+ * on the request's last permitted attempt. The model reads it in its history,
+ * so it says what was lost and how to go on. `previous` is the previous
+ * attempt's failure reason, if the ledger has one.
+ */
+function classifierRefusalNote(calls: string[], textSent: boolean, attempt: number, previous: string | undefined): string {
+  const lost = calls.length === 0
+    ? (textSent ? "The reply above is incomplete, and nothing was run." : "Nothing was run.")
+    : calls.length === 1
+      ? `The tool call it was writing (${callList(calls)}) was discarded, and nothing was run.`
+      : `The ${calls.length} tool calls it was writing (${callList(calls)}) were discarded, and nothing was run.`;
+  const history = previous
+    ? ` This was attempt ${attempt} of this request; the previous attempt ${clause(previous)}.`
+    : ` This was attempt ${attempt} of this request.`;
+  return `${textSent ? "\n\n" : ""}⚠️ Otterly: Anthropic's safety classifier stopped Claude's reply. ${lost}${history} ` +
+    "Otterly did not retry it again. If the work is legitimate, continue in smaller steps, e.g. write large files in parts.";
 }
 
 /** Input and output token counts from an engine's usage object, for metrics. */
@@ -910,7 +937,10 @@ async function handleFunctionCallingStream(
  * dropForRetry). A reply that reached its output limit (stop_reason
  * max_tokens) is never retried: the CLI is stopped at once, every call of the
  * turn is discarded, and the response ends with finish_reason "length" and a
- * note (outputLimitNote).
+ * note (outputLimitNote). A reply stopped by Anthropic's safety classifier
+ * (stop_reason refusal) also stops the CLI at once and discards every call;
+ * it is dropped for a retry while attempts remain, and otherwise ends with
+ * finish_reason "stop" and a note (classifierRefusalNote).
  */
 async function handleNativeToolStream(
   req: ParsedRequest,
@@ -963,6 +993,7 @@ async function handleNativeToolStream(
     let usage: unknown;
     let cost = 0;
     let cutOff: TurnStopEvent | null = null;
+    let refused: TurnStopEvent | null = null;
     try {
       for await (const event of engine.stream(prompt, options)) {
         if (abortController.signal.aborted) break;
@@ -986,6 +1017,13 @@ async function handleNativeToolStream(
           // continue) never starts, and nothing after this line is read.
           if (event.stopReason === "max_tokens") {
             cutOff = event;
+            break;
+          }
+          // Anthropic's safety classifier stopped the reply. Leaving the loop
+          // here stops the CLI before its own recovery (a second API request
+          // telling the model about the stop) begins.
+          if (event.stopReason === "refusal") {
+            refused = event;
             break;
           }
         } else if (event.type === "turn_retry") {
@@ -1087,6 +1125,32 @@ async function handleNativeToolStream(
       await out.text(outputLimitNote(discarded, out.sentText.length > 0, outputTokens, thinkingTokens));
       if (cutOff.usage) usage = cutOff.usage;
       await complete("length", 0);
+      return;
+    }
+
+    // Anthropic's safety classifier stopped the reply (the API's stop_reason
+    // "refusal"). Every call of the turn is discarded. A fresh sample of the
+    // same request can pass, so the
+    // stream is dropped for the client to retry while attempts remain; on the
+    // last permitted attempt the response ends with "stop" and a note the
+    // model can act on, instead of an error.
+    if (refused) {
+      const discarded = [...calls.map((c) => c.name), ...(refused.unfinishedCalls ?? [])];
+      const failedBefore = failedAttempts(fingerprint);
+      log("warn", {
+        requestId,
+        message: "native_classifier_refusal",
+        attempt: failedBefore + 1,
+        tools: discarded,
+        textChars: out.sentText.length,
+      });
+      if (failedBefore + 1 < MAX_ATTEMPTS) {
+        await dropForRetry(req, out, fingerprint, CLASSIFIER_REFUSAL_REASON, startedAt, { tools: discarded });
+        return;
+      }
+      await out.text(classifierRefusalNote(discarded, out.sentText.length > 0, failedBefore + 1, lastFailure(fingerprint)));
+      if (refused.usage) usage = refused.usage;
+      await complete("stop", 0);
       return;
     }
 
