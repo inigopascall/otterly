@@ -30,6 +30,7 @@ export class Session {
   private _sessionId: string | null = null;
   private closed = false;
   private started = false;
+  private laterTurnValidator?: (text: string) => void;
 
   // Event queue: background iteration pushes events, sendStream() pulls them
   private eventQueue: AgentEvent[] = [];
@@ -108,11 +109,18 @@ export class Session {
     return { text: resultText, cost, duration, sessionId, usage, tools };
   }
 
+  /** Validate a later-turn prompt when validation is registered. */
+  validateTurn(prompt: string): void {
+    if (this.started) this.laterTurnValidator?.(prompt);
+  }
+
   /** Send a message and stream events. */
   async *sendStream(prompt: string): AsyncGenerator<AgentEvent> {
     if (this.closed) {
       throw new AgentError("ABORTED", "Session has been closed.");
     }
+
+    this.validateTurn(prompt);
 
     if (!this.started) {
       // First call: start the query with the prompt baked into the message stream
@@ -239,6 +247,13 @@ export class Session {
       queryOptions.permissionMode = "default";
       queryOptions.canUseTool = wrapPermissionHandler(this.options.onPermission);
     }
+
+    Object.defineProperty(queryOptions, "registerLaterTurnValidator", {
+      value: (validate: (text: string) => void) => {
+        this.laterTurnValidator = validate;
+      },
+      enumerable: false,
+    });
 
     // Run the iteration in the background — push events to the queue
     (async () => {

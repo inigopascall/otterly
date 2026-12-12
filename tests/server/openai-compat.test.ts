@@ -65,6 +65,34 @@ describe("openai-compat", () => {
       const result = openaiToClaudeInput({} as any);
       expect(result.prompt).toBe("");
     });
+
+    it("preserves the Claude prompt byte-for-byte from 786ecd7", () => {
+      const result = openaiToClaudeInput({
+        messages: [
+          { role: "system", content: "Caller system" },
+          { role: "user", content: "Earlier" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: { name: "lookup", arguments: '{"id":1}' },
+              },
+            ],
+          },
+          { role: "tool", tool_call_id: "call_1", name: "lookup", content: "Found" },
+          { role: "user", content: "Now answer" },
+        ],
+      } as any);
+      expect(result).toEqual({
+        prompt:
+          'Previous conversation context:\nEarlier\n\n[Previous assistant response]: called function(s) lookup({"id":1})\n\n[Result of function lookup]: Found\n\n---\n\nCurrent message:\nNow answer',
+        systemPrompt: "Caller system",
+        isMultimodal: false,
+      });
+    });
   });
 
   describe("claudeResultToOpenai", () => {

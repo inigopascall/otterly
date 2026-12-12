@@ -406,13 +406,22 @@ describe("native client-tool mode through /v1/chat/completions on agy", () => {
   it.each([
     ["a toolSummary parameter", [{ type: "function", function: { name: "note", parameters: { type: "object", properties: { toolSummary: { type: "string" } } } } }]],
     ["a list that cannot fit", [{ type: "function", function: { name: "pick", parameters: { type: "object", properties: { v: { type: "string", enum: Array.from({ length: 6000 }, (_, i) => `value-${i}`) } } } } }]],
-  ])("falls back to the text path for %s", async (_label, tools) => {
+  ])("falls back to the text path for %s", async (label, tools) => {
     const out = await sse(await chat(await start(), "plain question", tools));
-    expect(out).toMatchObject({ content: "text-path reply\n", finish: "stop" });
+    if (label === "a list that cannot fit") {
+      // The oversized list is served by the text path, which sends the fixed fallback prompt on stdin.
+      expect(out.finish).toBe("stop");
+      expect(prompts()).toEqual(["Respond to the last message of the conversation above."]);
+      expect(spawns()[0].agent).toContain("\nCurrent message:\n");
+      expect(spawns()[0].agent).toContain("=== USER REQUEST ===\nplain question");
+      expect(spawns()[0].agent).toContain("=== REMINDER ===");
+    } else {
+      expect(out).toMatchObject({ content: "text-path reply\n", finish: "stop" });
+    }
     expect(spawns().every((s) => s.mcpConfig === undefined)).toBe(true);
   });
 
-  it("names offered tools in the flattened history as mcp_c_x", async () => {
+  it("names offered tools in the history, held in the agent file, as mcp_c_x", async () => {
     const url = await start();
     const out = await sse(await chat(url, "", TOOLS, [
       { role: "user", content: "What is the weather in Lisbon?" },
@@ -421,9 +430,50 @@ describe("native client-tool mode through /v1/chat/completions on agy", () => {
       { role: "user", content: "NATIVE_NONE" },
     ]));
     expect(out.finish).toBe("stop");
-    const sent = prompts().at(-1)!;
-    expect(sent).toContain('called function(s) mcp_c_get_weather({"city":"Lisbon"})');
-    expect(sent).toContain("[Result of function mcp_c_get_weather]: Sunny, 21 C");
-    expect(sent).not.toContain("mcp__c__");
+    // The history travels in the spawned agent's file; stdin carries only the latest message.
+    expect(prompts()).toEqual(["NATIVE_NONE"]);
+    const agent = spawns().find((s) => s.mcpConfig)!.agent as string;
+    expect(agent).toContain('called function(s) mcp_c_get_weather({"city":"Lisbon"})');
+    expect(agent).toContain("[Result of function mcp_c_get_weather]: Sunny, 21 C");
+    expect(agent).not.toContain("mcp__c__");
+  });
+
+  it("puts long native history after the Tool reference and sends only the latest turn", async () => {
+    const tools = syntheticTools();
+    const fitted = fitAgyTools(tools)!;
+    expect(fitted.reference).not.toBe("");
+    const earlierUser = "Earlier " + "x".repeat(200000);
+    const out = await sse(await chat(await start(), "", tools, [
+      { role: "system", content: "Answer tersely." },
+      { role: "user", content: earlierUser },
+      { role: "assistant", content: "Earlier reply" },
+      { role: "user", content: "Another question" },
+      { role: "assistant", content: "Another reply" },
+      { role: "user", content: "NATIVE_NONE" },
+    ]));
+    expect(out.finish).toBe("stop");
+    const run = spawns().find((s) => s.mcpConfig)!;
+    expect(run.agent).toBe(
+      header + "Answer tersely." + "\n\n" + fitted.reference + "\n\n# Previous conversation context\n" +
+      [earlierUser, "[Previous assistant response]: Earlier reply", "Another question", "[Previous assistant response]: Another reply"].join("\n\n"),
+    );
+    expect(prompts()).toEqual(["NATIVE_NONE"]);
+  });
+
+  it("keeps consecutive trailing native tool results together on stdin", async () => {
+    const out = await sse(await chat(await start(), "", TOOLS, [
+      { role: "user", content: "Weather and a file, please." },
+      { role: "assistant", content: null, tool_calls: [
+        { id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Lisbon"}' } },
+        { id: "call_2", type: "function", function: { name: "file_write", arguments: '{"filePath":"a.md","content":"x"}' } },
+      ] },
+      { role: "tool", tool_call_id: "call_1", name: "get_weather", content: "A" },
+      { role: "tool", tool_call_id: "call_2", name: "file_write", content: "B" },
+    ]));
+    expect(out.error).toBeUndefined();
+    expect(prompts()).toEqual(["[Result of function mcp_c_get_weather]: A\n\n[Result of function mcp_c_file_write]: B"]);
+    const agent = spawns().find((s) => s.mcpConfig)!.agent as string;
+    expect(agent).toContain("[Previous assistant response]: called function(s) mcp_c_get_weather(");
+    expect(agent).not.toContain("[Result of function");
   });
 });

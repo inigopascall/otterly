@@ -6,6 +6,20 @@ import { join } from "node:path";
 import { WebSocket } from "ws";
 import type { ApiServerHandle } from "../src/server/index.js";
 
+// The suite's paid allowance is confined to the approved model: startup probes try it first.
+vi.mock("../src/agy/models.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/agy/models.js")>();
+  return {
+    ...actual,
+    loadAgyModels: async (...args: Parameters<typeof actual.loadAgyModels>) => {
+      const models = await actual.loadAgyModels(...args);
+      const pinned = models.find(({ id }) => id === "gemini-4-hydrogen-low");
+      if (!pinned) throw new Error("The live agy suite requires gemini-4-hydrogen-low.");
+      return [pinned, ...models.filter(({ id }) => id !== pinned.id)];
+    },
+  };
+});
+
 const model = "gemini-4-hydrogen-low";
 const ids = new Set<string>();
 let handle: ApiServerHandle;

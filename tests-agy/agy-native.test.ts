@@ -10,6 +10,20 @@ import { startApiServer, type ApiServerHandle } from "../src/server/index.js";
 import { syntheticTools, SPECIAL_TOOLS } from "../tests/fixtures/agy-synthetic-tools.js";
 import { fitAgyTools } from "../src/agy/native.js";
 
+// The suite's paid allowance is confined to the approved model: startup probes try it first.
+vi.mock("../src/agy/models.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/agy/models.js")>();
+  return {
+    ...actual,
+    loadAgyModels: async (...args: Parameters<typeof actual.loadAgyModels>) => {
+      const models = await actual.loadAgyModels(...args);
+      const pinned = models.find(({ id }) => id === "gemini-4-hydrogen-low");
+      if (!pinned) throw new Error("The live agy suite requires gemini-4-hydrogen-low.");
+      return [pinned, ...models.filter(({ id }) => id !== pinned.id)];
+    },
+  };
+});
+
 const model = "gemini-4-hydrogen-low";
 let handle: ApiServerHandle;
 let dir: string;

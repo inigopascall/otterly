@@ -15,9 +15,11 @@ import { metrics } from "./metrics.js";
 import { getDefaultModel } from "./models.js";
 import { makeEngine } from "./engine-factory.js";
 import { getAgyQueryFn } from "../agy/server.js";
+import { AgyStdinLimitError, agyPrompt } from "../agy.js";
 import { AGY_NATIVE_TOOL_PREFIX, agyNativeToolsIneligible } from "../agy/native.js";
 import {
   openaiToClaudeInput,
+  openaiToAgyInput,
   claudeResultToOpenai,
   makeStreamChunk,
   sseData,
@@ -426,7 +428,12 @@ export async function handleChatCompletions(
   }
   noteAttempt(fingerprint);
 
-  const { prompt, systemPrompt, isMultimodal } = openaiToClaudeInput(body);
+  // agy gets its own rendering, which splits earlier turns (history) from the
+  // latest prompt; the Claude rendering has no history part.
+  const agy = getAgyQueryFn() !== null;
+  const { prompt, history, systemPrompt, isMultimodal } = agy
+    ? openaiToAgyInput(body)
+    : { ...openaiToClaudeInput(body), history: "" };
   const model = body.model || getDefaultModel();
 
   const abortController = new AbortController();
@@ -509,6 +516,10 @@ export async function handleChatCompletions(
     enginePrompt = `${instruction}\n\n=== USER REQUEST ===\n${prompt}\n\n${TOOL_CALL_REMINDER}`;
     options.clientToolCalls = true;
   }
+  // With earlier turns present, the prompt carries them as a branded payload
+  // that the agy transport unwraps.
+  if (history) enginePrompt = agyPrompt(enginePrompt, history);
+  const turnPrompt = history ? agyPrompt(prompt, history) : prompt;
 
   if (finalSystemPrompt) {
     options.systemPrompt = finalSystemPrompt;
@@ -530,10 +541,19 @@ export async function handleChatCompletions(
   if (sessionId) {
     const entry = apiSessions.get(sessionId);
     if (entry?.session) {
+      // Refuse an over-long turn before any stream or breaker accounting starts.
+      try {
+        entry.session.validateTurn(turnPrompt);
+      } catch (err) {
+        if (!(err instanceof AgyStdinLimitError)) throw err;
+        res.writeHead(413, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(openaiErrorBody(413, err.message)));
+        return;
+      }
       if (stream) {
-        await handleSessionStreaming(req, res, entry.session, prompt, model, sessionId, circuitBreaker);
+        await handleSessionStreaming(req, res, entry.session, turnPrompt, model, sessionId, circuitBreaker);
       } else {
-        await handleSessionNonStreaming(req, res, entry.session, prompt, model, sessionId, circuitBreaker);
+        await handleSessionNonStreaming(req, res, entry.session, turnPrompt, model, sessionId, circuitBreaker);
       }
       return;
     }
@@ -557,9 +577,9 @@ export async function handleChatCompletions(
   // path and is not yet supported on the CLI spawn path.
 
   if (stream) {
-    await handleStreaming(req, res, prompt, options, model, abortController, fingerprint, circuitBreaker);
+    await handleStreaming(req, res, turnPrompt, options, model, abortController, fingerprint, circuitBreaker);
   } else {
-    await handleNonStreaming(req, res, prompt, options, model, abortController, circuitBreaker);
+    await handleNonStreaming(req, res, turnPrompt, options, model, abortController, circuitBreaker);
   }
 }
 
@@ -960,10 +980,15 @@ async function handleNativeToolStream(
   const toolNames = tools.map((t) => t.function.name);
   const offered = new Set(toolNames);
   // agy shows tool x to the model as mcp_c_x; Claude as mcp__c__x.
-  const modelPrefix = getAgyQueryFn() ? AGY_NATIVE_TOOL_PREFIX : NATIVE_TOOL_PREFIX;
+  const agy = getAgyQueryFn() !== null;
+  const modelPrefix = agy ? AGY_NATIVE_TOOL_PREFIX : NATIVE_TOOL_PREFIX;
   const prefixedNames = toolNames.map((name) => modelPrefix + name);
   // The history names each offered tool as the CLI shows it to the model.
-  const { prompt } = openaiToClaudeInput(body, { toolName: nativeHistoryName(toolNames, modelPrefix) });
+  const renderOpts = { toolName: nativeHistoryName(toolNames, modelPrefix) };
+  const rendered = agy
+    ? openaiToAgyInput(body, renderOpts)
+    : { ...openaiToClaudeInput(body, renderOpts), history: "" };
+  const prompt = rendered.history ? agyPrompt(rendered.prompt, rendered.history) : rendered.prompt;
 
   const out = new SseStream(res, model, requestId);
   let files: NativeToolDir | null = null;

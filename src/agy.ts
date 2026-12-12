@@ -144,16 +144,53 @@ function nonEmpty(v: unknown): boolean {
   return false;
 }
 
+/** The largest user message, in UTF-8 bytes, sent on one agy stdin line. */
+export const AGY_MAX_STDIN_MESSAGE_BYTES = 150_000;
+
+/** A user message is larger than agy's stdin line cap. */
+export class AgyStdinLimitError extends Error {
+  constructor(public readonly bytes: number) {
+    super(`The message is ${bytes} bytes, over the agy stdin limit of ${AGY_MAX_STDIN_MESSAGE_BYTES} bytes.`);
+    this.name = "AgyStdinLimitError";
+  }
+}
+
+/** Throw AgyStdinLimitError when text is over the stdin message cap. */
+function assertAgyStdinMessageSize(text: string): void {
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > AGY_MAX_STDIN_MESSAGE_BYTES) throw new AgyStdinLimitError(bytes);
+}
+
+const AGY_PROMPT = Symbol();
+
+/** The text and history of a branded prompt, or null for anything else. */
+function unpackAgyPrompt(v: unknown): { text: string; history: string } | null {
+  if (!isObj(v) || (v as Record<symbol, unknown>)[AGY_PROMPT] !== true) return null;
+  return { text: String(v.text ?? ""), history: String(v.history ?? "") };
+}
+
+/**
+ * A prompt carrying a current message and earlier conversation history. The
+ * engine types prompts as strings and forwards them unchanged, so the branded
+ * object is cast to string at that seam; only agyQuery unpacks it.
+ */
+export function agyPrompt(text: string, history: string): string {
+  return { [AGY_PROMPT]: true, text, history } as unknown as string;
+}
+
 /** The text of a user message in the shape Session sends. */
 function userText(msg: unknown): string {
   const m = isObj(msg) ? msg : {};
   const inner = isObj(m.message) ? m.message : {};
   const c = inner.content;
+  const branded = unpackAgyPrompt(c);
+  if (branded) return branded.text;
   return typeof c === "string" ? c : JSON.stringify(c ?? "");
 }
 
-/** One stdin line for agy carrying a user message. */
-function userLine(text: string): string {
+/** One stdin line for agy carrying a user message; throws when it is over the cap. */
+export function userLine(text: string): string {
+  assertAgyStdinMessageSize(text);
   return JSON.stringify({ event: "user", message: { content: text } }) + "\n";
 }
 
@@ -205,9 +242,14 @@ export function createAgyQueryFn(
     if (native && turns) {
       throw new AgentError("TOOL_ISOLATION", "agy native client-tool mode serves one-shot runs only.");
     }
-    const firstPrompt = turns ? "" : typeof args.prompt === "string" ? args.prompt : JSON.stringify(args.prompt);
+    const oneShot = turns ? null : unpackAgyPrompt(args.prompt);
     const traceId = typeof opts.traceId === "string" ? opts.traceId : "";
     const systemPrompt = opts.systemPrompt ? String(opts.systemPrompt) : "You are a helpful assistant.";
+
+    // Let the Session reject an oversized later message without touching the child.
+    if (typeof opts.registerLaterTurnValidator === "function") {
+      (opts.registerLaterTurnValidator as (fn: (text: string) => void) => void)((prompt) => assertAgyStdinMessageSize(unpackAgyPrompt(prompt)?.text ?? prompt));
+    }
 
     return {
       async *[Symbol.asyncIterator]() {
@@ -281,6 +323,53 @@ export function createAgyQueryFn(
         };
 
         try {
+          // The first message and any earlier history. A Session's first
+          // message is awaited before anything is spawned.
+          let promptText = "";
+          let history = "";
+          if (turns) {
+            if (outer?.signal.aborted) {
+              outerAborted = true;
+              return;
+            }
+            let onFirstAbort: (() => void) | undefined;
+            const aborted = new Promise<null>((res) => {
+              if (!outer) return;
+              onFirstAbort = () => res(null);
+              outer.signal.addEventListener("abort", onFirstAbort, { once: true });
+            });
+            let got: IteratorResult<unknown> | null;
+            awaitingInput = true;
+            try {
+              got = await Promise.race([turns.next(), aborted]);
+            } finally {
+              awaitingInput = false;
+              if (outer && onFirstAbort) outer.signal.removeEventListener("abort", onFirstAbort);
+            }
+            if (!got || outer?.signal.aborted) {
+              outerAborted = true;
+              return;
+            }
+            if (got.done) return;
+            const m = isObj(got.value) ? got.value : {};
+            const inner = isObj(m.message) ? m.message : {};
+            const branded = unpackAgyPrompt(inner.content);
+            promptText = branded ? branded.text : userText(got.value);
+            history = branded ? branded.history : "";
+          } else if (oneShot) {
+            promptText = oneShot.text;
+            history = oneShot.history;
+          } else {
+            promptText = typeof args.prompt === "string" ? args.prompt : JSON.stringify(args.prompt);
+          }
+          // A message over the stdin cap moves into the history, and a fixed
+          // line asks agy to answer it.
+          if (Buffer.byteLength(promptText, "utf8") > AGY_MAX_STDIN_MESSAGE_BYTES) {
+            history = (history ? history + "\n\n" : "") + `Current message:\n${promptText}`;
+            promptText = "Respond to the last message of the conversation above.";
+          }
+          const firstLine = userLine(promptText);
+
           dir = await mkdtemp(join(tmpdir(), "otterly-agy-"));
           const agentDir = join(dir, ".agents", "agents", "otterly");
           await mkdir(agentDir, { recursive: true });
@@ -303,7 +392,11 @@ export function createAgyQueryFn(
             });
             traceWrite(traceId, "agy-mcp-config.json", nativeRun.mcpConfig);
           }
-          const agentMd = AGENT_HEADER + systemPrompt + (reference ? "\n\n" + reference : "");
+          const agentMd =
+            AGENT_HEADER +
+            systemPrompt +
+            (reference ? "\n\n" + reference : "") +
+            (history ? "\n\n# Previous conversation context\n" + history : "");
           await writeFile(join(agentDir, "agent.md"), agentMd);
           const settingsPath = join(dir, "settings.json");
           await writeFile(settingsPath, JSON.stringify(SETTINGS));
@@ -318,7 +411,7 @@ export function createAgyQueryFn(
             requestId: traceId,
             message: "agy_spawn",
             model,
-            promptChars: firstPrompt.length,
+            promptChars: promptText.length,
             systemPromptChars: systemPrompt.length,
             commandHead: cmdText.slice(0, 2000),
           });
@@ -326,13 +419,14 @@ export function createAgyQueryFn(
           traceWrite(traceId, "command.txt", cmdText);
 
           let input: string | LineFeed;
+          traceAppendRaw(traceId, "prompt.txt", firstLine);
           if (turns) {
+            // The first message is queued now; later ones follow each result.
+            turnActive = true;
+            feed.push(firstLine);
             input = feed;
-            void nextTurn();
           } else {
-            const line = userLine(firstPrompt);
-            traceAppendRaw(traceId, "prompt.txt", line);
-            input = line;
+            input = firstLine;
           }
 
           if (outer) {

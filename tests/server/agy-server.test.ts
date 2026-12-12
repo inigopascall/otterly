@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startApiServer, type ApiServerHandle } from "../../src/server/index.js";
 import { parseAgyModels } from "../../src/agy/models.js";
+import { createAgyQueryFn } from "../../src/agy.js";
+import { ClaudeEngine } from "../../src/engine.js";
+import { apiSessions } from "../../src/server/session-store.js";
 
 const fixture = fileURLToPath(new URL("../fixtures/fake-agy.mjs", import.meta.url));
 const gemini = "gemini-4-hydrogen-low";
@@ -52,7 +55,7 @@ function chat(url: string, text: string, stream = false) {
     body: JSON.stringify({ messages: [{ role: "user", content: text }], stream }),
   });
 }
-function records(): { argv?: string[]; conversationId?: string; stdin?: {message:{content:string}} }[] {
+function records(): { argv?: string[]; agent?: string; conversationId?: string; stdin?: {message:{content:string}} }[] {
   return existsSync(logfile) ? readFileSync(logfile, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
 }
 function usage(groups: unknown[]) {
@@ -152,4 +155,62 @@ it("returns only otterly with a diagnostic before any good quota result and pres
   expect(await res.json()).toEqual({ otterly: {
     engine: "agy", source: "none", observed_at: null, status: null, limited_until: null, live_error: "agy usage printed no JSON: not json", config_dir: null, account: null, groups: [],
   } });
+});
+
+it("keeps text-bridge instructions on stdin but sends its conversation history through the agent", async () => {
+  const url = await start();
+  const res = await fetch(`${url}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      messages: [
+        { role: "user", content: "Earlier user" },
+        { role: "assistant", content: "Earlier reply" },
+        { role: "user", content: "plain question" },
+      ],
+      tools: [{ type: "function", function: { name: "get_weather", description: "Weather", parameters: { type: "object", properties: {} } } }],
+      stream: false,
+    }),
+  });
+  expect(res.status).toBe(200);
+  const spawns = records().filter((e) => e.conversationId);
+  expect(spawns).toHaveLength(1);
+  expect(spawns[0].agent).toMatch(/\n\n# Previous conversation context\nEarlier user\n\n\[Previous assistant response\]: Earlier reply$/);
+  const text = records().find((e) => e.stdin)!.stdin!.message.content;
+  expect(text).toContain("get_weather");
+  expect(text).toContain("=== USER REQUEST ===\nplain question");
+  expect(text).toContain("=== REMINDER ===");
+  expect(text).not.toContain("Earlier user");
+  expect(text).not.toContain("Earlier reply");
+});
+
+it("returns HTTP 413 before SSE headers for an oversized later agy Session turn", async () => {
+  const url = await start();
+  const session = new ClaudeEngine(undefined, createAgyQueryFn(bin, { getDefaultModel: () => gemini })).session();
+  apiSessions.create("cap-fixture", { session });
+  try {
+    await session.send("short first");
+    const res = await fetch(`${url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        session_id: "cap-fixture",
+        stream: true,
+        messages: [
+          { role: "user", content: "Earlier user" },
+          { role: "assistant", content: "Earlier reply" },
+          { role: "user", content: "é".repeat(80_000) },
+        ],
+      }),
+    });
+    expect(res.status).toBe(413);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    const body = await res.json();
+    expect(body.error.type).toBe("invalid_request_error");
+    expect(body.error.message).toContain("150000");
+    expect(records().filter((e) => e.conversationId)).toHaveLength(1);
+    expect(records().filter((e) => e.stdin).map((e) => e.stdin!.message.content)).toEqual(["short first"]);
+  } finally {
+    apiSessions.delete("cap-fixture");
+  }
 });

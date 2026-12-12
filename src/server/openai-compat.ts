@@ -129,6 +129,67 @@ export function toOpenAIUsage(usage: unknown): OpenAIUsage {
 
 // ── Conversion Functions ──
 
+/** One rendered conversation message, tagged with the role it came from. */
+interface RenderedPart {
+  role: "user" | "assistant" | "tool";
+  text: string;
+}
+
+/**
+ * Render OpenAI chat messages into role-tagged text parts. The last system
+ * message becomes the system prompt; every other message becomes one part.
+ * `toolName` renames each tool the history names.
+ */
+function renderOpenAIMessages(
+  body: OpenAIChatRequest,
+  toolName: (name: string) => string,
+): { parts: RenderedPart[]; systemPrompt: string | null; isMultimodal: boolean } {
+  const messages = body.messages || [];
+  let systemPrompt: string | null = null;
+  const conversationParts: RenderedPart[] = [];
+  let isMultimodal = false;
+
+  for (const msg of messages) {
+    if (msg.role === "system") {
+      systemPrompt = typeof msg.content === "string" ? msg.content : "";
+    } else if (msg.role === "user") {
+      if (typeof msg.content === "string") {
+        conversationParts.push({ role: "user", text: msg.content });
+      } else if (Array.isArray(msg.content)) {
+        // Multimodal content: extract text parts, note image presence
+        const textParts: string[] = [];
+        for (const part of msg.content) {
+          if (part.type === "text" && part.text) {
+            textParts.push(part.text);
+          } else if (part.type === "image_url") {
+            isMultimodal = true;
+            textParts.push("[Image provided]");
+          }
+        }
+        conversationParts.push({ role: "user", text: textParts.join("\n") });
+      }
+    } else if (msg.role === "assistant") {
+      // An assistant turn may be plain text or a function-call request.
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        const calls = msg.tool_calls
+          .map((tc) => `${toolName(tc.function.name)}(${tc.function.arguments})`)
+          .join(", ");
+        conversationParts.push({ role: "assistant", text: `[Previous assistant response]: called function(s) ${calls}` });
+      } else {
+        const text = typeof msg.content === "string" ? msg.content : "";
+        conversationParts.push({ role: "assistant", text: `[Previous assistant response]: ${text}` });
+      }
+    } else if (msg.role === "tool") {
+      // The caller executed a function we requested and is returning its output.
+      const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content ?? "");
+      const label = msg.name ? `function ${toolName(msg.name)}` : `function call ${msg.tool_call_id || ""}`.trim();
+      conversationParts.push({ role: "tool", text: `[Result of ${label}]: ${text}` });
+    }
+  }
+
+  return { parts: conversationParts, systemPrompt, isMultimodal };
+}
+
 /**
  * Convert OpenAI chat messages into a prompt string + systemPrompt
  * for the otterly engine. Detects multimodal content.
@@ -141,49 +202,8 @@ export function openaiToClaudeInput(body: OpenAIChatRequest, opts: { toolName?: 
   systemPrompt: string | null;
   isMultimodal: boolean;
 } {
-  const messages = body.messages || [];
-  let systemPrompt: string | null = null;
-  const conversationParts: string[] = [];
-  let isMultimodal = false;
-  const toolName = opts.toolName ?? ((name: string) => name);
-
-  for (const msg of messages) {
-    if (msg.role === "system") {
-      systemPrompt = typeof msg.content === "string" ? msg.content : "";
-    } else if (msg.role === "user") {
-      if (typeof msg.content === "string") {
-        conversationParts.push(msg.content);
-      } else if (Array.isArray(msg.content)) {
-        // Multimodal content: extract text parts, note image presence
-        const textParts: string[] = [];
-        for (const part of msg.content) {
-          if (part.type === "text" && part.text) {
-            textParts.push(part.text);
-          } else if (part.type === "image_url") {
-            isMultimodal = true;
-            textParts.push("[Image provided]");
-          }
-        }
-        conversationParts.push(textParts.join("\n"));
-      }
-    } else if (msg.role === "assistant") {
-      // An assistant turn may be plain text or a function-call request.
-      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-        const calls = msg.tool_calls
-          .map((tc) => `${toolName(tc.function.name)}(${tc.function.arguments})`)
-          .join(", ");
-        conversationParts.push(`[Previous assistant response]: called function(s) ${calls}`);
-      } else {
-        const text = typeof msg.content === "string" ? msg.content : "";
-        conversationParts.push(`[Previous assistant response]: ${text}`);
-      }
-    } else if (msg.role === "tool") {
-      // The caller executed a function we requested and is returning its output.
-      const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content ?? "");
-      const label = msg.name ? `function ${toolName(msg.name)}` : `function call ${msg.tool_call_id || ""}`.trim();
-      conversationParts.push(`[Result of ${label}]: ${text}`);
-    }
-  }
+  const { parts, systemPrompt, isMultimodal } = renderOpenAIMessages(body, opts.toolName ?? ((name: string) => name));
+  const conversationParts = parts.map((p) => p.text);
 
   let prompt: string;
   if (conversationParts.length <= 1) {
@@ -195,6 +215,34 @@ export function openaiToClaudeInput(body: OpenAIChatRequest, opts: { toolName?: 
   }
 
   return { prompt, systemPrompt, isMultimodal };
+}
+
+/**
+ * Convert OpenAI chat messages into agy input. `prompt` is the last rendered
+ * message, or every consecutive trailing tool message, joined with blank
+ * lines and carrying no label. `history` is all earlier rendered messages
+ * joined the same way ("" when there are none).
+ *
+ * `opts.toolName` renames each tool the history names.
+ */
+export function openaiToAgyInput(body: OpenAIChatRequest, opts: { toolName?: (name: string) => string } = {}): {
+  prompt: string;
+  history: string;
+  systemPrompt: string | null;
+  isMultimodal: boolean;
+} {
+  const { parts, systemPrompt, isMultimodal } = renderOpenAIMessages(body, opts.toolName ?? ((name: string) => name));
+
+  // The stdin tail starts at the last part, extended back over trailing tool parts.
+  let start = parts.length > 0 ? parts.length - 1 : 0;
+  if (parts.length > 0 && parts[start].role === "tool") {
+    while (start > 0 && parts[start - 1].role === "tool") start--;
+  }
+
+  const prompt = parts.slice(start).map((p) => p.text).join("\n\n");
+  const history = parts.slice(0, start).map((p) => p.text).join("\n\n");
+
+  return { prompt, history, systemPrompt, isMultimodal };
 }
 
 // ── Function calling ──
@@ -524,6 +572,8 @@ export function errorToHttpStatus(err: unknown): number {
   if (err instanceof AgentError && err.code === "TOOL_ISOLATION") return 502;
   if (err instanceof AgentError && err.code === "NATIVE_TURN_UNEXPECTED") return 502;
   if (err instanceof AgentError && err.code === "TIMEOUT") return 504;
+  // agy stdin overflow, matched by name so this module does not import the transport.
+  if (err instanceof Error && err.name === "AgyStdinLimitError") return 413;
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   if (msg.includes("anthropic_api_key") || msg.includes("authentication") || msg.includes("not_authenticated") || msg.includes("not logged in")) {
     return 401;
@@ -543,6 +593,7 @@ export function openaiErrorBody(status: number, message: string): { error: { mes
     401: "authentication_error",
     429: "rate_limit_error",
     402: "billing_error",
+    413: "invalid_request_error",
     502: "network_error",
     504: "timeout_error",
   };

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAgyQueryFn } from "../src/agy.js";
+import { AGY_MAX_STDIN_MESSAGE_BYTES, AgyStdinLimitError, createAgyQueryFn, userLine } from "../src/agy.js";
 import { ClaudeEngine } from "../src/engine.js";
 
 const fixture = fileURLToPath(new URL("fixtures/fake-agy.mjs", import.meta.url));
@@ -113,6 +113,62 @@ describe("agy stream-json transport", () => {
     expect(existsSync(chat.cwd)).toBe(false);
     await expectClean(chat.conversationId!);
   }, 4_500);
+
+  it("moves an oversized one-shot turn into the agent file", async () => {
+    const prompt = "é".repeat(75001);
+    expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(AGY_MAX_STDIN_MESSAGE_BYTES);
+    await engine().run(prompt);
+    const [chat] = chats();
+    expect(chat.agent).toBe(`${header}${neutral}\n\n# Previous conversation context\nCurrent message:\n${prompt}`);
+    expect(input()).toEqual([wire("Respond to the last message of the conversation above.")]);
+    await expectClean(chat.conversationId!);
+  });
+
+  it("guards decoded stdin text at the UTF-8 byte boundary before spawn", () => {
+    expect(AGY_MAX_STDIN_MESSAGE_BYTES).toBe(150_000);
+    const atCap = "é".repeat(75000);
+    expect(Buffer.byteLength(atCap, "utf8")).toBe(AGY_MAX_STDIN_MESSAGE_BYTES);
+    expect(userLine(atCap)).toBe(JSON.stringify({ event: "user", message: { content: atCap } }) + "\n");
+    const overCap = atCap + "a";
+    expect(Buffer.byteLength(overCap, "utf8")).toBe(AGY_MAX_STDIN_MESSAGE_BYTES + 1);
+    expect(() => userLine(overCap)).toThrow(AgyStdinLimitError);
+    expect(logged()).toEqual([]);
+  });
+
+  it("moves the first Session turn into the agent file and rejects an oversized later turn without a child write", async () => {
+    const fallback = "Respond to the last message of the conversation above.";
+    const first = "é".repeat(75001);
+    const expectedAgent = `${header}${neutral}\n\n# Previous conversation context\nCurrent message:\n${first}`;
+    const session = engine().session();
+    try {
+      await session.send(first);
+      const [chat] = chats();
+      const agentFile = join(chat.cwd, ".agents", "agents", "otterly", "agent.md");
+      expect(readFileSync(agentFile, "utf8")).toBe(expectedAgent);
+      expect(input()).toEqual([wire(fallback)]);
+
+      let error: unknown;
+      try {
+        await session.send("é".repeat(75001));
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(AgyStdinLimitError);
+      expect((error as AgyStdinLimitError).message).toContain("150000");
+      expect(input()).toEqual([wire(fallback)]);
+      expect(readFileSync(agentFile, "utf8")).toBe(expectedAgent);
+
+      expect(await session.send("small")).toMatchObject({ text: "echo: small\n" });
+      expect(chats()).toHaveLength(1);
+      expect(input()).toEqual([wire(fallback), wire("small")]);
+    } finally {
+      session.close();
+    }
+    const [chat] = chats();
+    await expectClean(chat.conversationId!);
+    expect(logged()).toContainEqual({ pid: chat.pid, eof: true });
+    expect(existsSync(chat.cwd)).toBe(false);
+  });
 
   it("does not expose agy's manage_task as a native tool call", async () => {
     expect(await engine().run("MANAGE_TASK")).toMatchObject({ text: "echo: MANAGE_TASK\n", tools: [] });
