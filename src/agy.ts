@@ -33,7 +33,7 @@ import {
 } from "./agy/native.js";
 
 /** The agy CLI version this adapter was last checked against. */
-export const TESTED_AGY_CLI_VERSION = "1.5.29";
+export const TESTED_AGY_CLI_VERSION = "1.5.30";
 
 /** The agy CLI found by findAgyCLI. */
 export interface AgyCLIInfo {
