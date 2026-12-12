@@ -23,11 +23,27 @@ export class AgentError extends Error {
   }
 }
 
-export function classifyError(err: unknown): AgentError {
+export function classifyError(err: unknown, provider?: "agy"): AgentError {
   if (err instanceof AgentError) return err;
 
   const e = err instanceof Error ? err : new Error(String(err));
   const msg = e.message || String(err);
+
+  if (provider === "agy" && /authentication|unauthenticated|not (logged|signed) in|sign[- ]in|log[- ]in|401/i.test(msg)) {
+    return new AgentError(
+      "NOT_AUTHENTICATED",
+      "Not authenticated. Run `agy` to sign in.",
+      e
+    );
+  }
+
+  if (provider === "agy" && /usage limit|quota|resource.?exhausted|rate.?limit|429/i.test(msg)) {
+    return new AgentError(
+      "RATE_LIMITED",
+      "Rate limited by the API (429). Wait a moment and try again.",
+      e
+    );
+  }
 
   if (msg.includes("ANTHROPIC_API_KEY") || msg.includes("authentication") || msg.includes("not logged in") || msg.includes("claude login")) {
     return new AgentError(

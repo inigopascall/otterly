@@ -37,6 +37,8 @@ import {
   cliSemver,
   TESTED_CLAUDE_CLI_VERSION,
 } from "../engine.js";
+import { prepareAgyEngine, verifyAgyCLI, verifyAgyNativeClientTools, activateAgyEngine, getAgyQueryFn } from "../agy/server.js";
+import { TESTED_AGY_CLI_VERSION } from "../agy.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 import { openApiSpec } from "./swagger.js";
 import { getPlaygroundHtml } from "./playground.js";
@@ -95,8 +97,15 @@ const INFERENCE_PATHS = new Set(["/v1/chat/completions", "/api/run", "/api/strea
 
 /** HTTP 429 for a request that arrives while the Claude account is at its
  *  usage limit. Retry-After gives the seconds until the limit lifts. */
-function sendUsageLimitError(res: ServerResponse, format: "openai" | "native", limit: UsageLimit): void {
-  const message = `Claude usage limit reached (${limit.type}); resets at ${new Date(limit.until).toISOString()}.`;
+function sendUsageLimitError(
+  res: ServerResponse,
+  format: "openai" | "native",
+  limit: UsageLimit,
+  engine: "claude" | "agy" = "claude",
+): void {
+  const message = engine === "agy"
+    ? `Antigravity usage limit reached (${limit.type}); resets at ${new Date(limit.until).toISOString()}.`
+    : `Claude usage limit reached (${limit.type}); resets at ${new Date(limit.until).toISOString()}.`;
   res.writeHead(429, { "Content-Type": "application/json", "Retry-After": String(limit.retryAfterS) });
   res.end(JSON.stringify(format === "openai"
     ? { error: { message, type: "rate_limit_error", code: 429 } }
@@ -124,6 +133,8 @@ export interface ApiServerOptions {
    *  (native-tools.ts). Default false. With verifyCli, the server also checks
    *  this mode's isolation before listening and refuses to start if it fails. */
   nativeTools?: boolean;
+  /** Inference engine: "claude" (default) or "agy". */
+  engine?: string;
 }
 
 export interface ApiServerHandle {
@@ -160,7 +171,16 @@ function resolveWorkingDir(requested?: string): string {
 }
 
 export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiServerHandle> {
+  const engine = opts.engine ?? "claude";
+  if (engine !== "claude" && engine !== "agy") {
+    throw new Error(`Unknown engine "${engine}" (OTTERLY_ENGINE). Use "claude" or "agy".`);
+  }
+  if (engine === "claude" && getAgyQueryFn()) {
+    throw new Error(`An agy engine is already active in this process; it cannot start a Claude server (OTTERLY_ENGINE).`);
+  }
   const port = opts.port ?? 11435;
+  // The port the server is actually listening on (differs from `port` when 0 is requested).
+  let servedPort = port;
   const workingDir = resolveWorkingDir(opts.workingDir);
 
   const apiKey = process.env.OTTERLY_API_KEY || null;
@@ -173,7 +193,19 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
   // flags, or still offers tools or MCP servers with them.
   let cliLine = "not checked (verifyCli: false)";
   let cliWarning = "";
-  if (opts.verifyCli !== false) {
+  const agy = engine === "agy" ? await prepareAgyEngine(opts.verifyCli !== false) : null;
+  if (agy?.cli && opts.verifyCli !== false) {
+    await verifyAgyCLI(agy, workingDir);
+    const { version: versionText, path: cliPath } = agy.cli;
+    const version = cliSemver(versionText);
+    cliLine = `${versionText} at ${cliPath} · isolation verified`;
+    if (version !== TESTED_AGY_CLI_VERSION) {
+      cliWarning = `agy ${version || versionText} has not been tested with this build (tested: ${TESTED_AGY_CLI_VERSION}). Run the CLI suite: pnpm exec vitest run --config vitest.agy.config.ts`;
+    }
+  }
+  // The quota tracker for this server's engine.
+  const activeQuota = agy?.tracker ?? quota;
+  if (engine === "claude" && opts.verifyCli !== false) {
     const check = await verifyClaudeCLI();
     if (!check.ok || !check.cli) {
       throw new Error(check.problem || "The claude CLI check failed.");
@@ -188,12 +220,14 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
   // placeholder server's tools and that no call reaches it.
   let clientToolsLine = opts.nativeTools ? "native (not checked)" : "text instruction";
   if (opts.nativeTools && opts.verifyCli !== false) {
-    const native = await verifyNativeClientTools(workingDir);
+    const native = agy ? await verifyAgyNativeClientTools(agy, workingDir) : await verifyNativeClientTools(workingDir);
     if (!native.ok) {
       throw new Error(native.problem || "The native client-tool check failed.");
     }
     clientToolsLine = "native (isolation verified)";
   }
+  // Make the agy engine the active one for this process; undone on close or a listen error.
+  const deactivateAgy = agy ? activateAgyEngine(agy) : undefined;
   startTraceRetention();
 
   const ctx: ServerContext = { workingDir, apiKey, nativeTools: opts.nativeTools === true };
@@ -259,7 +293,7 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
         sendAuthError(res, "native");
         return;
       }
-      jsonResponse(res, 200, await quota.snapshot({ refresh: url.searchParams.get("refresh") === "1", cwd: ctx.workingDir }));
+      jsonResponse(res, 200, await activeQuota.snapshot({ refresh: url.searchParams.get("refresh") === "1", cwd: ctx.workingDir }));
       return;
     }
 
@@ -304,7 +338,7 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
 
     // GET /playground and /dashboard — both served by the same UI shell
     if (req.method === "GET" && (path === "/playground" || path === "/dashboard")) {
-      const html = getPlaygroundHtml(port, PKG_VERSION);
+      const html = getPlaygroundHtml(servedPort, PKG_VERSION);
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(html);
       return;
@@ -337,9 +371,9 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
     // the same way. Answered before the rate limiter, the circuit breaker and
     // the queue, without starting the CLI, and not counted as a
     // circuit-breaker failure.
-    const usageLimit = INFERENCE_PATHS.has(path) ? await quota.refreshLimit(ctx.workingDir) : null;
+    const usageLimit = INFERENCE_PATHS.has(path) ? await activeQuota.refreshLimit(ctx.workingDir) : null;
     if (usageLimit && !usageLimit.modelFamily) {
-      sendUsageLimitError(res, format, usageLimit);
+      sendUsageLimitError(res, format, usageLimit, engine);
       logResponse(requestId, req.method!, path, 429, Date.now() - startTime);
       return;
     }
@@ -489,13 +523,16 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
     }
 
     // Clean up
+    deactivateAgy?.();
     rateLimiter.destroy();
     apiSessions.destroy();
     console.log("Shutdown complete.");
   }
 
   return new Promise((resolve, reject) => {
+    let listening = false;
     server.on("error", (err: NodeJS.ErrnoException) => {
+      if (!listening) deactivateAgy?.();
       if (err.code === "EADDRINUSE") {
         console.error(`Port ${port} is in use. Try a different port with -p <port>.`);
       }
@@ -503,6 +540,13 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
     });
 
     server.listen({ port, host: opts.host }, () => {
+      listening = true;
+      // For agy, report the real bound port (matters when port 0 was requested).
+      if (engine === "agy") {
+        const addr = server.address();
+        if (addr && typeof addr === "object") servedPort = addr.port;
+      }
+      const port = servedPort;
       console.log(`\n  otterly serve — local inference server`);
       console.log(`  ──────────────────────────────────────`);
       console.log(`  OpenAI compat : http://localhost:${port}/v1/chat/completions`);
@@ -517,7 +561,12 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
       console.log(`  Working dir   : ${workingDir}`);
       console.log(`  Interface     : ${opts.host ?? "all interfaces"}`);
       console.log(`  Timeouts      : ${Math.round(requestTimeoutMs / 1000)} s request · ${Math.round(streamTimeoutMs / 1000)} s stream · ${Math.round(idleTimeoutMs / 1000)} s idle`);
-      console.log(`  Claude CLI    : ${cliLine}`);
+      if (agy) {
+        console.log(`  Engine        : agy`);
+        console.log(`  Antigravity CLI : ${cliLine}`);
+      } else {
+        console.log(`  Claude CLI    : ${cliLine}`);
+      }
       console.log(`  Client tools  : ${clientToolsLine}`);
       if (cliWarning) console.log(`  ⚠ ${cliWarning}`);
       if (apiKey) {
@@ -530,8 +579,9 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
       resolve({
         server,
         wss,
-        port,
+        port: servedPort,
         close() {
+          deactivateAgy?.();
           rateLimiter.destroy();
           apiSessions.destroy();
           wss.close();

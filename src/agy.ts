@@ -1,0 +1,664 @@
+import { execFileSync } from "child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "fs/promises";
+import { homedir, tmpdir } from "os";
+import { isAbsolute, join, resolve } from "path";
+import {
+  CLI_BACKSTOP_MS,
+  CliTerminatedError,
+  CliUsageLimitError,
+  DEFAULT_TIMEOUT_MS,
+  EFFORT_LEVELS,
+  LineFeed,
+  PROGRESS_INTERVAL_MS,
+  formatCommand,
+  getIdleTimeoutMs,
+  isAsyncIterable,
+  spawnWithAbort,
+  streamLines,
+  type QueryFn,
+} from "./engine.js";
+import { AgentError, classifyError } from "./errors.js";
+import { log, logDiag } from "./server/logger.js";
+import { traceAppend, traceAppendRaw, traceEnabled, traceWrite } from "./server/trace.js";
+import { NATIVE_SERVER_NAME, NATIVE_TOOL_PREFIX } from "./server/native-tools.js";
+import {
+  AGY_INTERNAL_TOOLS,
+  AGY_NATIVE_TOOL_PREFIX,
+  agyNativeServer,
+  fitAgyTools,
+  readAgyHookCalls,
+  readAgyNativeTools,
+  writeAgyNativeRun,
+  type AgyNativeRun,
+} from "./agy/native.js";
+
+/** The agy CLI version this adapter was last checked against. */
+export const TESTED_AGY_CLI_VERSION = "1.5.29";
+
+/** The agy CLI found by findAgyCLI. */
+export interface AgyCLIInfo {
+  path: string;
+  version: string;
+}
+
+/** Run `<path> --version` (no shell, 5 s limit). Null when it fails. */
+function probeAgy(path: string): AgyCLIInfo | null {
+  try {
+    const version = execFileSync(path, ["--version"], { stdio: "pipe", timeout: 5000 }).toString().trim();
+    return version ? { path, version } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Absolute path of `name` on PATH, or null. `--` makes the name an operand, never an option. */
+function whichPath(name: string): string | null {
+  try {
+    const p = execFileSync("which", ["--", name], { stdio: "pipe" }).toString().trim();
+    return p || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Find the agy CLI. Order: OTTERLY_DISABLE_AGY_CLI=1 (none); an explicit
+ * OTTERLY_AGY_BIN (a path, relative ones resolved, or a name searched on
+ * PATH), which is never replaced by another binary when invalid; agy on PATH;
+ * ~/.local/bin/agy. Only a binary whose --version succeeds is returned. The
+ * answer is not cached.
+ */
+export function findAgyCLI(): AgyCLIInfo | null {
+  if (process.env.OTTERLY_DISABLE_AGY_CLI === "1") return null;
+
+  const explicit = (process.env.OTTERLY_AGY_BIN || "").trim();
+  if (explicit) {
+    if (explicit.includes("/") || explicit.includes("\\")) {
+      return probeAgy(isAbsolute(explicit) ? explicit : resolve(explicit));
+    }
+    const found = whichPath(explicit);
+    return found ? probeAgy(found) : null;
+  }
+
+  const onPath = whichPath("agy");
+  if (onPath) {
+    const info = probeAgy(onPath);
+    if (info) return info;
+  }
+  return probeAgy(join(homedir(), ".local", "bin", "agy"));
+}
+
+const AGENT_HEADER =
+  "---\nname: otterly\ndescription: Plain chat model with no tools.\ntools: []\nmainAgent: true\nsubagent: false\n---\n";
+
+const SETTINGS = {
+  toolPermission: "strict",
+  disableSlashCommands: true,
+  permissions: {
+    allow: [] as string[],
+    ask: [] as string[],
+    deny: ["read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "command(*)", "mcp(*)"],
+  },
+};
+
+const EXHAUSTION_RE = /usage limit|quota|resource.?exhausted|rate.?limit|429/i;
+
+/** How long an idle session gets to exit after EOF before it is killed. */
+const GRACEFUL_EXIT_MS = 3000;
+
+/** True when v is a non-null, non-array object. */
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Ask agy to delete a conversation it created. Best effort; never throws.
+ * Ids starting with "-" are never passed on, so they cannot act as flags.
+ */
+function cleanConversation(agyBin: string, id: string, traceId: string): void {
+  if (!id || id.startsWith("-")) {
+    log("warn", { requestId: traceId, message: "agy_clean_skipped", reason: "unsafe conversation id" });
+    return;
+  }
+  const failed = (err: unknown) => {
+    log("warn", {
+      requestId: traceId,
+      message: "agy_clean_failed",
+      conversationId: id,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  };
+  try {
+    Promise.resolve(
+      spawnWithAbort([agyBin, "conversations", "clean", "--yes", id], { timeoutMs: 30_000, programName: "agy" }),
+    ).catch(failed);
+  } catch (err) {
+    failed(err);
+  }
+}
+
+/** A non-empty array or object, i.e. something that widens what a run may do. */
+function nonEmpty(v: unknown): boolean {
+  if (Array.isArray(v)) return v.length > 0;
+  if (v && typeof v === "object") return Object.keys(v).length > 0;
+  return false;
+}
+
+/** The text of a user message in the shape Session sends. */
+function userText(msg: unknown): string {
+  const m = isObj(msg) ? msg : {};
+  const inner = isObj(m.message) ? m.message : {};
+  const c = inner.content;
+  return typeof c === "string" ? c : JSON.stringify(c ?? "");
+}
+
+/** One stdin line for agy carrying a user message. */
+function userLine(text: string): string {
+  return JSON.stringify({ event: "user", message: { content: text } }) + "\n";
+}
+
+function num(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+/**
+ * Build a QueryFn that runs the agy CLI in a throwaway, tool-less agent
+ * directory and yields Claude-style stream-json messages. A string prompt is
+ * one turn; an async iterable prompt is a multi-turn Session.
+ */
+export function createAgyQueryFn(
+  agyBin: string,
+  defaults: { getDefaultModel?: () => string; onExhaustion?: () => void } = {},
+): QueryFn {
+  return function agyQuery(args: { prompt: unknown; options: Record<string, unknown> }): AsyncIterable<Record<string, unknown>> {
+    const opts = args.options || {};
+
+    // Refuse anything that would give the model tools or a permission path.
+    for (const key of ["tools", "allowedTools", "disallowedTools"]) {
+      if (nonEmpty(opts[key])) {
+        throw new AgentError("TOOL_ISOLATION", `agy runs cannot be given ${key}.`);
+      }
+    }
+    if (opts.canUseTool !== undefined) {
+      throw new AgentError("TOOL_ISOLATION", "agy runs cannot be combined with canUseTool.");
+    }
+    // MCP servers and client tools only as native client-tool mode sets them:
+    // the route's one placeholder server. Anything else throws.
+    const native = agyNativeServer(opts);
+
+    const model = typeof opts.model === "string" && opts.model ? opts.model : defaults.getDefaultModel?.() || "";
+    if (!model) throw new AgentError("UNKNOWN", "No model was requested and no default agy model is configured.");
+
+    const effortArgs: string[] = [];
+    if (opts.effort !== undefined && !/-(low|medium|high|xhigh|max)$/.test(model)) {
+      let effort = String(opts.effort);
+      if (effort === "none" || effort === "minimal") effort = "low";
+      if (!EFFORT_LEVELS.includes(effort)) {
+        throw new Error(`effort must be one of ${EFFORT_LEVELS.join(", ")}`);
+      }
+      effortArgs.push("--effort", effort);
+    }
+    const resume = opts.resume ? String(opts.resume) : "";
+    const resumeArgs = resume ? ["--conversation", resume] : [];
+
+    const turns = isAsyncIterable(args.prompt) ? args.prompt[Symbol.asyncIterator]() : null;
+    if (native && turns) {
+      throw new AgentError("TOOL_ISOLATION", "agy native client-tool mode serves one-shot runs only.");
+    }
+    const firstPrompt = turns ? "" : typeof args.prompt === "string" ? args.prompt : JSON.stringify(args.prompt);
+    const traceId = typeof opts.traceId === "string" ? opts.traceId : "";
+    const systemPrompt = opts.systemPrompt ? String(opts.systemPrompt) : "You are a helpful assistant.";
+
+    return {
+      async *[Symbol.asyncIterator]() {
+        const outer = opts.abortController as AbortController | undefined;
+        const childAc = new AbortController();
+        const feed = new LineFeed();
+        let awaitingInput = false;
+        // A one-shot run has its turn in flight from the start; a Session
+        // has none until its first message is sent.
+        let turnActive = !turns;
+        let convId = "";
+        let vetted = false;
+        let outerAborted = false;
+        let killTimer: NodeJS.Timeout | null = null;
+        let dir = "";
+        // Native client-tool mode: the run's hook files, and each step agy
+        // reported for one of the client's tools, in order.
+        let nativeRun: AgyNativeRun | null = null;
+        const clientSteps: Array<{ key: number | null; name: string; state: string }> = [];
+
+        const serverTimeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
+        const timeoutMs = turns ? undefined : serverTimeoutMs + CLI_BACKSTOP_MS;
+        const idleMs = typeof opts.idleTimeoutMs === "number" && opts.idleTimeoutMs > 0 ? opts.idleTimeoutMs : getIdleTimeoutMs();
+
+        const timing = { spawnedAt: Date.now(), lastAt: Date.now(), lines: 0, firstLineMs: -1, maxGapMs: 0 };
+        let outcome = "stopped";
+        let parsed = 0;
+        let skipped = 0;
+        let thinkingTokens = 0;
+        let progress: NodeJS.Timeout | null = null;
+
+        // After a successful turn: wait for the Session's next message, or
+        // end stdin when its caller is finished. Nothing is sent once the
+        // outer signal has aborted, even if a pending message arrives.
+        const nextTurn = async (): Promise<void> => {
+          if (outerAborted) {
+            feed.end();
+            return;
+          }
+          awaitingInput = true;
+          try {
+            const next = await turns!.next();
+            if (next.done || outerAborted) {
+              feed.end();
+            } else {
+              const line = userLine(userText(next.value));
+              traceAppendRaw(traceId, "prompt.txt", line);
+              turnActive = true;
+              feed.push(line);
+            }
+          } catch {
+            feed.end();
+          } finally {
+            awaitingInput = false;
+          }
+        };
+
+        // Idle with nothing in flight: let agy exit by itself, with a kill
+        // fallback. Mid-turn: stop it at once.
+        const onOuterAbort = () => {
+          outerAborted = true;
+          if (awaitingInput && !turnActive) {
+            feed.end();
+            if (!killTimer) {
+              killTimer = setTimeout(() => childAc.abort(), GRACEFUL_EXIT_MS);
+              killTimer.unref?.();
+            }
+          } else {
+            childAc.abort();
+          }
+        };
+
+        try {
+          dir = await mkdtemp(join(tmpdir(), "otterly-agy-"));
+          const agentDir = join(dir, ".agents", "agents", "otterly");
+          await mkdir(agentDir, { recursive: true });
+          // A native run: the placeholder server with every offered tool eager,
+          // the capture hooks, and any omitted description continuations or
+          // stripped parameter notes, which go at the end of the agent file.
+          let reference = "";
+          if (native) {
+            const fitted = fitAgyTools(readAgyNativeTools(native));
+            if (!fitted) throw new AgentError("UNKNOWN", "The offered tools do not fit agy's tool-definition budget, even shortened.");
+            nativeRun = await writeAgyNativeRun(dir, native, fitted);
+            reference = fitted.reference;
+            logDiag("info", {
+              requestId: traceId,
+              message: "agy_native_tools",
+              tools: fitted.tools.length,
+              altered: fitted.altered,
+              bytesBefore: fitted.bytesBefore,
+              bytesAfter: fitted.bytesAfter,
+            });
+            traceWrite(traceId, "agy-mcp-config.json", nativeRun.mcpConfig);
+          }
+          const agentMd = AGENT_HEADER + systemPrompt + (reference ? "\n\n" + reference : "");
+          await writeFile(join(agentDir, "agent.md"), agentMd);
+          const settingsPath = join(dir, "settings.json");
+          await writeFile(settingsPath, JSON.stringify(SETTINGS));
+
+          const cmd = [
+            agyBin, "--agent", "otterly", "--settings", settingsPath, "--model", model,
+            ...effortArgs, ...resumeArgs,
+            "--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json",
+          ];
+          const cmdText = formatCommand(cmd);
+          logDiag("info", {
+            requestId: traceId,
+            message: "agy_spawn",
+            model,
+            promptChars: firstPrompt.length,
+            systemPromptChars: systemPrompt.length,
+            commandHead: cmdText.slice(0, 2000),
+          });
+          traceWrite(traceId, "agent.md", agentMd);
+          traceWrite(traceId, "command.txt", cmdText);
+
+          let input: string | LineFeed;
+          if (turns) {
+            input = feed;
+            void nextTurn();
+          } else {
+            const line = userLine(firstPrompt);
+            traceAppendRaw(traceId, "prompt.txt", line);
+            input = line;
+          }
+
+          if (outer) {
+            if (outer.signal.aborted) onOuterAbort();
+            else outer.signal.addEventListener("abort", onOuterAbort, { once: true });
+          }
+
+          progress = setInterval(() => {
+            const now = Date.now();
+            log("info", {
+              requestId: traceId,
+              message: "cli_progress",
+              model,
+              elapsedS: Math.round((now - timing.spawnedAt) / 1000),
+              lines: timing.lines,
+              silentS: Math.round((now - timing.lastAt) / 1000),
+              thinkingTokens,
+            });
+          }, PROGRESS_INTERVAL_MS);
+          progress.unref?.();
+
+          const onLine = (line: string) => {
+            const now = Date.now();
+            const gap = now - timing.lastAt;
+            if (gap > timing.maxGapMs) timing.maxGapMs = gap;
+            if (timing.firstLineMs < 0) timing.firstLineMs = now - timing.spawnedAt;
+            timing.lastAt = now;
+            timing.lines++;
+            const m = /"event"\s*:\s*"([^"]*)"/.exec(line.slice(0, 200));
+            traceAppend(traceId, "cli-stdout.live.ndjson", line);
+            traceAppend(traceId, "cli-timing.tsv", `${now - timing.spawnedAt}\t${gap}\t${line.length}\t${m ? m[1] : ""}`);
+          };
+          const onStderr = (chunk: Buffer) => traceAppendRaw(traceId, "cli-stderr.txt", chunk.toString("utf-8"));
+
+          let prevIn = 0;
+          let prevOut = 0;
+          let prevCache = 0;
+
+          for await (const line of streamLines(cmd, {
+            cwd: dir,
+            programName: "agy",
+            abortController: childAc,
+            timeoutMs,
+            idleTimeoutMs: idleMs,
+            idleExempt: () => awaitingInput,
+            input,
+            onLine,
+            onStderr,
+          })) {
+            let parsedLine: unknown;
+            try {
+              parsedLine = JSON.parse(line);
+            } catch {
+              skipped++;
+              logDiag("warn", { requestId: traceId, message: "cli_line_unparsed", lineChars: line.length, head: line.slice(0, 300) });
+              continue;
+            }
+            if (!isObj(parsedLine)) {
+              skipped++;
+              logDiag("warn", { requestId: traceId, message: "cli_line_unparsed", lineChars: line.length, head: line.slice(0, 300) });
+              continue;
+            }
+            parsed++;
+            const obj = parsedLine;
+            const kind = typeof obj.event === "string" ? obj.event : "";
+
+            if (kind === "init") {
+              // Record the id first so the conversation is cleaned up even
+              // when the isolation checks below reject the run.
+              if (typeof obj.conversation_id === "string" && obj.conversation_id) convId = obj.conversation_id;
+              if (!convId) throw new AgentError("TOOL_ISOLATION", "agy init message has no conversation_id.");
+              const init = obj.init;
+              if (!isObj(init)) throw new AgentError("TOOL_ISOLATION", "agy init message is malformed.");
+              if (init.agent !== "otterly" || init.permission_mode !== "strict") {
+                throw new AgentError("TOOL_ISOLATION", "agy did not start in the isolated otterly agent with strict permissions.");
+              }
+              vetted = true;
+              if (native) {
+                // agy's init never lists MCP tools, so the inventory the
+                // engine's native reader checks is the one this run was given.
+                yield {
+                  type: "system",
+                  subtype: "init",
+                  session_id: convId,
+                  model: typeof init.model === "string" && init.model ? init.model : model,
+                  cwd: typeof init.cwd === "string" && init.cwd ? init.cwd : dir,
+                  tools: native.toolNames.map((name) => NATIVE_TOOL_PREFIX + name),
+                  mcp_servers: [{ name: NATIVE_SERVER_NAME, status: "connected" }],
+                  permissionMode: "dontAsk",
+                  agy_tools: init.tools,
+                };
+                yield { type: "stream_event", event: { type: "message_start", message: {} } };
+                continue;
+              }
+              yield {
+                type: "system",
+                subtype: "init",
+                session_id: convId,
+                model: typeof init.model === "string" && init.model ? init.model : model,
+                cwd: typeof init.cwd === "string" && init.cwd ? init.cwd : dir,
+                tools: [],
+                mcp_servers: [],
+                agy_tools: init.tools,
+              };
+              continue;
+            }
+
+            if (kind === "step_update") {
+              if (!vetted) throw new AgentError("TOOL_ISOLATION", "agy sent output before a vetted init message.");
+              const step = obj.step_update;
+              if (!isObj(step)) throw new AgentError("UNKNOWN", "agy step_update message is malformed.");
+              if (isObj(step.usage)) thinkingTokens += num(step.usage.thinking_tokens);
+              const stepType = typeof step.step_type === "string" ? step.step_type : "";
+              if (stepType === "agent_response") {
+                const delta = step.text_delta;
+                // In a native turn the calls come last: reply text after a
+                // client tool call means the turn did not stop at its calls.
+                if (clientSteps.length > 0 && typeof delta === "string" && delta) {
+                  if (delta.trim()) {
+                    throw new AgentError("NATIVE_TURN_UNEXPECTED", "agy wrote reply text after a client tool call");
+                  }
+                  continue;
+                }
+                if (typeof delta === "string" && delta) {
+                  yield {
+                    type: "stream_event",
+                    event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: delta } },
+                  };
+                }
+                continue;
+              }
+              if (stepType === "tool") {
+                const tool = typeof step.tool_name === "string" ? step.tool_name : "";
+                if (!tool) throw new AgentError("NATIVE_TOOL_CALL", "agy sent a tool step with no tool name.");
+                if (tool === "manage_task" || (native && AGY_INTERNAL_TOOLS.has(tool))) {
+                  logDiag("info", { requestId: traceId, message: "agy_internal_tool", tool });
+                  continue;
+                }
+                if (native && tool.startsWith(AGY_NATIVE_TOOL_PREFIX)) {
+                  // A call to one of the client's tools. The hook denies it,
+                  // so its step must end in ERROR; anything else may have run.
+                  const state = typeof step.state === "string" ? step.state : "";
+                  const key = typeof step.step_index === "number" ? step.step_index : null;
+                  let entry = key !== null
+                    ? clientSteps.find((s) => s.key === key)
+                    : state !== "ACTIVE"
+                      ? [...clientSteps].reverse().find((s) => s.name === tool && s.state === "ACTIVE")
+                      : undefined;
+                  if (!entry) {
+                    entry = { key, name: tool, state };
+                    clientSteps.push(entry);
+                  } else {
+                    entry.state = state;
+                  }
+                  if (state !== "ACTIVE" && state !== "ERROR") {
+                    throw new AgentError("TOOL_ISOLATION", `agy's step for the client tool ${tool} ended ${state || "without a state"}, not refused.`);
+                  }
+                  continue;
+                }
+                throw new AgentError("NATIVE_TOOL_CALL", `agy tried to call the tool ${tool}.`);
+              }
+              continue;
+            }
+
+            if (kind === "result") {
+              if (!vetted) throw new AgentError("TOOL_ISOLATION", "agy sent a result before a vetted init message.");
+              const res = obj.result;
+              if (!isObj(res)) throw new AgentError("UNKNOWN", "agy result message is malformed.");
+              const status = typeof res.status === "string" ? res.status : "";
+              if (!status) throw new AgentError("UNKNOWN", "agy result message has no status.");
+              if (status !== "SUCCESS") {
+                const text = typeof res.error === "string" && res.error ? res.error : `agy stopped: ${status}`;
+                feed.end();
+                if (EXHAUSTION_RE.test(text)) {
+                  try { defaults.onExhaustion?.(); } catch { /* observers must not break the run */ }
+                  throw new CliUsageLimitError(text, "Antigravity");
+                }
+                throw classifyError(new Error(text), "agy");
+              }
+              if (typeof res.response !== "string" || !isObj(res.usage)) {
+                throw new AgentError("UNKNOWN", "agy success result is malformed.");
+              }
+              turnActive = false;
+              const u = res.usage;
+              const cumIn = num(u.input_tokens);
+              const cumOut = num(u.output_tokens);
+              const cumCache = num(u.cache_read_tokens);
+              const usage = {
+                input_tokens: cumIn - prevIn,
+                output_tokens: cumOut - prevOut,
+                cache_read_input_tokens: cumCache - prevCache,
+              };
+              prevIn = cumIn;
+              prevOut = cumOut;
+              prevCache = cumCache;
+              if (nativeRun) {
+                // The calls come from the hook log, which has their full
+                // arguments; the stream's copies are trimmed. Each client tool
+                // step must match a hook record, in order and by name.
+                const open = clientSteps.find((s) => s.state !== "ERROR");
+                if (open) {
+                  throw new AgentError("TOOL_ISOLATION", `agy's step for the client tool ${open.name} ended ${open.state || "without a state"}, not refused.`);
+                }
+                const read = readAgyHookCalls(nativeRun.hookLog);
+                if ("problem" in read) {
+                  throw new AgentError("NATIVE_TURN_UNEXPECTED", `the agy hook log is unusable (${read.problem})`);
+                }
+                const calls = read.calls;
+                if (calls.length !== clientSteps.length || calls.some((c, i) => c.name !== clientSteps[i].name)) {
+                  throw new AgentError(
+                    "NATIVE_TURN_UNEXPECTED",
+                    `agy's tool steps [${clientSteps.map((s) => s.name).join(", ")}] do not match the calls its hook recorded [${calls.map((c) => c.name).join(", ")}]`,
+                  );
+                }
+                for (let i = 0; i < calls.length; i++) {
+                  const index = i + 1;
+                  const name = NATIVE_TOOL_PREFIX + calls[i].name.slice(AGY_NATIVE_TOOL_PREFIX.length);
+                  yield {
+                    type: "stream_event",
+                    event: { type: "content_block_start", index, content_block: { type: "tool_use", id: `toolu_agy_${index}`, name, input: {} } },
+                  };
+                  yield {
+                    type: "stream_event",
+                    event: { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(calls[i].args) } },
+                  };
+                  yield { type: "stream_event", event: { type: "content_block_stop", index } };
+                }
+                yield {
+                  type: "stream_event",
+                  event: { type: "message_delta", delta: { stop_reason: calls.length > 0 ? "tool_use" : "end_turn" }, usage },
+                };
+                yield { type: "stream_event", event: { type: "message_stop" } };
+                yield {
+                  type: "result",
+                  subtype: calls.length > 0 ? "error_max_turns" : "success",
+                  is_error: false,
+                  result: res.response,
+                  session_id: convId,
+                  duration_ms: num(res.duration_seconds) * 1000,
+                  total_cost_usd: 0,
+                  usage,
+                };
+                continue;
+              }
+              // Register the wait for the next message before the result is
+              // yielded, so the Session can answer it at once.
+              if (turns) void nextTurn();
+              yield {
+                type: "result",
+                subtype: "success",
+                is_error: false,
+                result: res.response,
+                session_id: convId,
+                duration_ms: num(res.duration_seconds) * 1000,
+                total_cost_usd: 0,
+                usage,
+              };
+              continue;
+            }
+            // Unknown, user_input and checkpoint events are ignored.
+          }
+
+          // The stream ended while a turn was still waiting for its result.
+          if (turnActive && !outerAborted) {
+            throw new AgentError("UNKNOWN", "agy exited without a result.");
+          }
+          outcome = "exited";
+        } catch (err) {
+          outcome = err instanceof CliTerminatedError ? err.reason : "error";
+          if (err instanceof CliTerminatedError) {
+            logDiag("warn", {
+              requestId: traceId,
+              message: "cli_terminated",
+              reason: err.reason,
+              elapsedMs: err.elapsedMs,
+              stderrTail: err.stderr.slice(-500),
+            });
+          }
+          throw err;
+        } finally {
+          feed.end();
+          if (progress) clearInterval(progress);
+          if (killTimer) clearTimeout(killTimer);
+          outer?.signal.removeEventListener("abort", onOuterAbort);
+          const now = Date.now();
+          logDiag("info", {
+            requestId: traceId,
+            message: "cli_timing",
+            outcome,
+            totalMs: now - timing.spawnedAt,
+            lines: timing.lines,
+            firstLineMs: timing.firstLineMs,
+            maxGapMs: Math.max(timing.maxGapMs, now - timing.lastAt),
+            trailingSilenceMs: now - timing.lastAt,
+          });
+          logDiag("info", {
+            requestId: traceId,
+            message: "cli_stdout",
+            lines: timing.lines,
+            parsedLines: parsed,
+            skippedLines: skipped,
+            thinkingTokens,
+          });
+          // The child has exited by now. Delete the conversation it created.
+          if (convId && !resume) cleanConversation(agyBin, convId, traceId);
+          if (nativeRun && traceEnabled()) {
+            try {
+              traceWrite(traceId, "agy-hooks.ndjson", await readFile(nativeRun.hookLog, "utf8"));
+            } catch {
+              // no calls were recorded
+            }
+          }
+          if (dir) {
+            try {
+              await rm(dir, { recursive: true, force: true });
+            } catch (err) {
+              logDiag("warn", {
+                requestId: traceId,
+                message: "agy_dir_cleanup_failed",
+                dir,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+        }
+      },
+    };
+  };
+}

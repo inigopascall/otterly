@@ -39,7 +39,18 @@ export const MODELS: ModelInfo[] = [
 export const CLAUDE_MODELS = MODELS;
 
 /** Default model identifier. */
-export const DEFAULT_MODEL = "claude-opus-5-5";
+const CLAUDE_DEFAULT_MODEL = "claude-opus-5-5";
+export let DEFAULT_MODEL = CLAUDE_DEFAULT_MODEL;
+let agyModels: ModelInfo[] | null = null;
+
+export function selectAgyModels(catalog: ModelInfo[] | null): void {
+  agyModels = catalog;
+  DEFAULT_MODEL = catalog === null ? CLAUDE_DEFAULT_MODEL : (catalog[0]?.id ?? "");
+}
+
+export function getModelOwner(): "anthropic" | "google" {
+  return agyModels === null ? "anthropic" : "google";
+}
 
 // ---------------------------------------------------------------------------
 // Accessors
@@ -47,7 +58,7 @@ export const DEFAULT_MODEL = "claude-opus-5-5";
 
 /** Returns the model catalog. */
 export function getModels(): ModelInfo[] {
-  return MODELS;
+  return agyModels ?? MODELS;
 }
 
 /** Returns the default model ID. */
@@ -63,5 +74,5 @@ export function findModel(id: string): ModelInfo {
   const catalog = getModels();
   const found = catalog.find((m) => m.id === id);
   if (found) return found;
-  return catalog.find((m) => m.id === getDefaultModel()) ?? catalog[0];
+  return catalog.find((m) => m.id === getDefaultModel()) ?? catalog[0] ?? { id, label: id, contextWindow: 1_048_576 };
 }

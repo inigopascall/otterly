@@ -1,6 +1,6 @@
 <p align="center">
   <h1 align="center">otterly</h1>
-  <p align="center"><strong>Ollama for Claude.</strong> Use your Claude Code subscription as a local AI API. For free.</p>
+  <p align="center"><strong>Ollama for Claude and Antigravity.</strong> Use your Claude Code subscription, or your signed-in Antigravity CLI, as a local AI API.</p>
 </p>
 
 <p align="center">
@@ -26,6 +26,8 @@
 This is a fork of [Otterly](https://github.com/ReallyArtificial/otterly) by Harsh Joshi. I use it every day to run Claude inside [AiderDesk](https://github.com/hotovo/aider-desk). The original is at **[github.com/ReallyArtificial/otterly](https://github.com/ReallyArtificial/otterly)**; everything else on this page describes the fork.
 
 ### What's different from the original
+
+The notes below describe the default Claude engine. The optional Antigravity engine is covered under [Setup](#alternative-use-the-antigravity-engine).
 
 **Claude can't touch your computer on its own**
 
@@ -63,7 +65,7 @@ This is a fork of [Otterly](https://github.com/ReallyArtificial/otterly) by Hars
 
 **Works as a provider in 9router**
 
-- [My fork of 9router](https://github.com/inigopascall/9router) adds an **Otterly** provider. Point it at an Otterly server's `/v1` address and 9router sends Claude requests through it, and shows the subscription's usage from `/api/quota`.
+- [My fork of 9router](https://github.com/inigopascall/9router) adds an **Otterly** provider (`otterly`) and an **Otterly (Antigravity)** provider (`otterly-agy`). Point either at an Otterly server's `/v1` address; the Antigravity provider is for Otterly servers running the `agy` engine. 9router shows quota groups on its quota page.
 
 **Up-to-date model list**
 
@@ -86,7 +88,7 @@ If you `import` Otterly into a Node.js script rather than running the server, Cl
 
 You already pay **\$20–\$200/month** for Claude Code. Then you build a side project, a script, a tiny agent, and Anthropic charges you **again** per token via the API. That's double-paying for the same brain.
 
-**Otterly fixes that.** It turns your existing Claude Code subscription into a local, OpenAI-compatible API, exactly like Ollama does for open-source models, powered by the Claude that you're already paying for.
+**Otterly fixes that.** It turns your existing Claude Code subscription into a local, OpenAI-compatible API, exactly like Ollama does for open-source models, powered by the Claude that you're already paying for. Prefer Google's Antigravity? The same server can run on your signed-in `agy` CLI instead (see [Setup](#alternative-use-the-antigravity-engine)).
 
 ```bash
 npx otterly serve
@@ -106,8 +108,65 @@ Same OpenAI-compatible API. Zero per-token cost. No API keys.
 
 ## Setup
 
-Otterly drives your **Claude Code** subscription through the `claude` CLI that is
-already installed and signed in on your machine. It never handles API keys.
+The selected CLI handles sign-in to the provider. `OTTERLY_API_KEY` is separate:
+it optionally authenticates client requests to Otterly. The numbered steps
+below set up the default engine, Claude Code.
+
+### Alternative: use the Antigravity engine
+
+Otterly can instead run on Google's Antigravity CLI, `agy`.
+
+```bash
+agy                                  # sign in once
+OTTERLY_ENGINE=agy otterly serve     # start the server on Antigravity
+```
+
+The engine is chosen once for the whole server process, not per request. If
+`OTTERLY_ENGINE` is unset or set to `claude`, nothing changes and Claude is used.
+To embed it, pass `startApiServer({ engine: "agy" })`. Use one server engine per
+process when embedding Otterly, too.
+
+Otterly finds `agy` through `OTTERLY_AGY_BIN` if you set it. Without that
+override it looks on your PATH, then falls back to `~/.local/bin/agy`.
+
+What differs from Claude, and how it affects your choices:
+
+- **Startup uses your allowance.** Verified startup checks the `agy` binary,
+  models, and quota, then makes one real model probe. When native client tools
+  are enabled, it makes one additional probe. These real calls use your
+  Antigravity allowance.
+- **Models come from the CLI.** Models are loaded from `agy models` at startup
+  and refreshed periodically. The first parsed model is the default.
+- **Effort.** An effort suffix on the model name wins over `reasoning_effort`.
+- **No thinking text.** Antigravity does not stream its reasoning, so a long
+  `xhigh` turn can be quiet for a while.
+- **Working directory.** Inference runs in a temporary isolated directory, so `-d`
+  is ignored for inference.
+- **System prompt.** Each run uses its own agent; your caller system prompt
+  supplements Google's, and the agent is asked to expose no tools.
+- **Tools stay off.** The full built-in tool inventory still appears at
+  initialization, even with strict permissions. Otterly's strict settings deny
+  those tools, and the adapter aborts a run if the agent attempts an unexpected
+  tool step.
+- **Client tools.** With native mode enabled, eligible streamed requests use
+  native client tools under the same eligibility rules as Claude, provided
+  there is no top-level `toolSummary` parameter and the tools fit the budget
+  after shortening. Antigravity silently drops tools from oversized lists, so
+  Otterly shortens definitions and puts omitted description text and parameter
+  notes in the Tool reference. Otherwise, Otterly uses the text bridge.
+- **Best-effort conversation cleanup.** Otterly attempts cleanup when agy
+  reports a conversation ID for a newly created run or Session. Resumed
+  conversations are preserved.
+- **Quota.** `GET /api/quota` reads `agy usage --json`. It reports the CLI's
+  quota groups and includes the usual window aliases only where available.
+  A run reporting exhaustion or an exhausted active bucket in the primary group
+  can put HTTP inference on hold. The hold ends at the reset, a short fallback
+  deadline, or when a newer report shows room in every primary-group bucket.
+  Held requests get HTTP 429 with `Retry-After`. See [the architecture guide](AGENTS.md#12-subscription-quota).
+
+First run `pnpm install`, then `pnpm run test:agy` for a live integration check.
+It makes real calls using your allowance, requires a signed-in `agy` CLI, and
+the model named in the tests must be available.
 
 ### 1. Install and sign in to Claude Code (once)
 
@@ -229,7 +288,7 @@ That's the whole product. Keep reading if you want details.
 npm install otterly
 ```
 
-You also need Claude Code installed and signed in. Otterly auto-detects npm installs, Homebrew, and standalone binaries. Anything that gives you a working `claude` command.
+You also need Claude Code installed and signed in. For Antigravity, see the controller-specific [Setup](#alternative-use-the-antigravity-engine). Otterly auto-detects npm installs, Homebrew, and standalone binaries. Anything that gives you a working `claude` command.
 
 ```bash
 # Verify
@@ -573,14 +632,14 @@ This is exactly what `npx otterly serve` runs under the hood. Bundle it inside a
 | `GET /playground` | HTML | Interactive API explorer in your browser |
 | `GET /api/status` | JSON | Health + queue stats |
 | `GET /api/metrics` | JSON | Today + lifetime usage, recent runs, top tools |
-| `GET /api/quota` | JSON | Usage of your Claude subscription: the 5-hour and weekly windows, read from `claude /usage` and the CLI's own rate-limit events, in the shape of Anthropic's own usage endpoint. Needs the `Bearer` token when `OTTERLY_API_KEY` is set |
+| `GET /api/quota` | JSON | Usage of the signed-in subscription for the running engine. Claude: the 5-hour and weekly windows, read from `claude /usage` and the CLI's own rate-limit events, in the shape of Anthropic's own usage endpoint. Antigravity: the quota groups from `agy usage --json`. Needs the `Bearer` token when `OTTERLY_API_KEY` is set |
 | `GET /swagger.json` | OpenAPI 3.0 | Full spec. Generate a client in any language. |
 
 Plus all the boring-but-essential stuff:
 
 - **Concurrency control.** Request queue prevents fork-bombing your machine.
 - **Rate limiting.** Per-IP token bucket, configurable.
-- **Circuit breaker.** Bails out on cascading Claude Code failures.
+- **Circuit breaker.** Bails out on cascading engine failures.
 - **Auth.** Set `OTTERLY_API_KEY` to require `Bearer` tokens.
 - **Graceful shutdown.** Drains in-flight requests before exiting.
 - **CORS.** Works straight from the browser.
@@ -597,16 +656,16 @@ npx otterly serve --port 11435 --dir ./project --max-concurrent 3
 |---|---|---|
 | `-p, --port` | `11435` | Port to listen on |
 | `-H, --host` | all interfaces | Interface to listen on, e.g. `127.0.0.1` |
-| `-d, --dir` | an empty scratch directory, `otterly-scratch` in the system temp folder | Working directory Claude runs in |
-| `--max-concurrent` | `5` | Parallel Claude processes |
+| `-d, --dir` | an empty scratch directory, `otterly-scratch` in the system temp folder | Working directory Claude runs in (ignored for Antigravity inference) |
+| `--max-concurrent` | `5` | Parallel engine processes |
 | `--max-queue` | `50` | Max queued requests |
 | `--queue-timeout` | `120` | Seconds a request may wait in the queue before 408 |
 | `--rate-limit` | `60` | Requests/min per client |
 | `--request-timeout` | `2700` | Seconds a non-streamed request may run before 504 |
 | `--stream-timeout` | `2700` | Seconds a streamed request may run before it is stopped |
-| `--idle-timeout` | `300` | Seconds a Claude run may go without any output before it is stopped |
+| `--idle-timeout` | `300` | Seconds a run may go without any output before it is stopped |
 
-Programmatic options on `startApiServer()` mirror the flags, plus `requestTimeoutMs`, `streamTimeoutMs`, `queueTimeoutMs`, and `verifyCli` (default `true`; `false` skips the startup check of the `claude` CLI). Set `OTTERLY_API_KEY` in the environment to require Bearer auth.
+Programmatic options on `startApiServer()` mirror the flags, plus `engine` (`"claude"` by default, or `"agy"`), `nativeTools`, `requestTimeoutMs`, `streamTimeoutMs`, `queueTimeoutMs`, and `verifyCli` (default `true`; `false` skips verification of the selected CLI; for agy, binary and model discovery are still attempted). Set `OTTERLY_NATIVE_TOOLS=1` to enable native tools for the CLI server. The environment variable `OTTERLY_ENGINE=agy` selects Antigravity for the CLI server, and `OTTERLY_AGY_BIN` overrides the `agy` binary. Set `OTTERLY_API_KEY` in the environment to require Bearer auth.
 
 ## Rebuild & restart
 
@@ -660,7 +719,10 @@ const handle = await startApiServer({ port: 11435 });
 
 ## Why this is allowed to exist
 
-Otterly is a **transport layer**. It does not jailbreak Claude, does not bypass any usage limits, does not redistribute model weights, does not store your prompts. Every request flows through your **own** authenticated Claude Code installation, subject to your subscription's normal limits.
+Otterly is a **transport layer**. Inference uses your own authenticated CLI
+and remains subject to that account's usage limits. Otterly does not write
+prompt traces by default; enabling tracing records them. Antigravity itself
+saves conversations before Otterly attempts cleanup.
 
 What you save is the *second meter*: the per-token API bill on top of the subscription you already pay.
 
@@ -671,8 +733,8 @@ Why is it called "otterly"? Because otters carry their tools with them, and your
 ## Requirements
 
 - **Node.js 18+**
-- **Claude Code CLI** (`claude`) on your PATH and signed in (`claude --version` to confirm). Otterly checks it at startup and will not start without it.
-- An active Claude subscription (Pro, Max, or Team)
+- For the default Claude engine: **Claude Code CLI** (`claude`) on your PATH and signed in (`claude --version` checks the binary, not sign-in). Otterly checks it at startup and will not start without it. An active Claude subscription (Pro, Max, or Team) is needed.
+- For the Antigravity engine instead: the `agy` CLI, signed in (see [Setup](#alternative-use-the-antigravity-engine)).
 
 ---
 
@@ -689,33 +751,3 @@ PRs and issues welcome at [github.com/ReallyArtificial/otterly](https://github.c
 ## License
 
 MIT. Use it for anything, ship it anywhere, don't blame me when an otter gets in your codebase.
-
----
-
-## Verify
-
-These checks cover the fork's claims above: `GET /api/quota`, the usage-limit
-answer, `-H, --host`, the model list, the ports and the CLI suite command. Run
-from the Z-Book. Expected values follow `#`.
-
-```bash
-cd /home/inigo/code/iwd/otterly
-grep -F -c 'req.method === "GET" && path === "/api/quota"' src/server/index.ts     # 1
-grep -A4 'path === "/api/quota"' src/server/index.ts | grep -c 'checkAuth(req, ctx)' # 1
-grep -F -c 'const EVENT_WINDOWS = ["five_hour", "seven_day"];' src/server/quota.ts # 1
-grep -c 'api.anthropic.com' src/server/quota.ts                                  # 0
-grep -F -c 'host:             { type: "string",  short: "H" },' src/cli.ts        # 1
-grep -F -c 'host: values.host,' src/cli.ts                                        # 1
-grep -F -c 'server.listen({ port, host: opts.host }' src/server/index.ts           # 1
-grep -F -c 'export const DEFAULT_MODEL = "claude-opus-5-5";' src/server/models.ts # 1
-grep -c '{ id: "claude-' src/server/models.ts                                    # 8
-grep -F -c 'const INFERENCE_PATHS = new Set(' src/server/index.ts                 # 1
-grep -F -c '"Retry-After": String(limit.retryAfterS)' src/server/index.ts         # 1
-grep -c 'localhost:1143[4]' README.md                                             # 0
-grep -c 'pnpm dl[x]' README.md                                                    # 0
-grep -F -c 'pnpm exec vitest run --config vitest.cli.config.ts' src/server/index.ts # 1
-```
-
-Manual checks:
-
-- The link to the 9router fork in "About this fork" opens the fork on GitHub.

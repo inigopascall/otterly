@@ -8,6 +8,7 @@ export default defineConfig({
     // `claude`, on PATH.
     env: {
       OTTERLY_DISABLE_CLAUDE_CLI: "1",
+      OTTERLY_DISABLE_AGY_CLI: "1",
     },
   },
 });

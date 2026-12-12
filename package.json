@@ -28,6 +28,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:cli": "vitest run --config vitest.cli.config.ts",
+    "test:agy": "vitest run --config vitest.agy.config.ts",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

@@ -279,8 +279,8 @@ export class CliTerminatedError extends Error {
 }
 
 export class CliUsageLimitError extends AgentError {
-  constructor(text: string) {
-    super("RATE_LIMITED", `Claude API error 429: ${text}`);
+  constructor(text: string, label = "Claude") {
+    super("RATE_LIMITED", `${label} API error 429: ${text}`);
   }
 }
 
@@ -336,6 +336,7 @@ export function killAllChildren(signal: NodeJS.Signals = "SIGTERM"): number {
  */
 export interface SpawnWithAbortOptions {
   cwd?: string;
+  programName?: string;
   abortController?: AbortController;
   /** Hard timeout in ms. Triggers the same kill ladder as abort. Unset: no limit. */
   timeoutMs?: number;
@@ -359,6 +360,7 @@ export interface SpawnWithAbortOptions {
 }
 
 export function spawnWithAbort(cmd: string | string[], opts: SpawnWithAbortOptions): Promise<string> {
+  const programName = opts.programName ?? "claude";
   const killGraceMs = opts.killGraceMs ?? 5000;
   const doSpawn = opts.spawnFn ?? spawn;
 
@@ -524,10 +526,10 @@ export function spawnWithAbort(cmd: string | string[], opts: SpawnWithAbortOptio
       } else if (code === null && signal) {
         // Killed from outside (e.g. server shutdown). Its output is incomplete,
         // so it must not be passed off as a finished run.
-        reject(new CliTerminatedError("killed", `claude was killed by ${signal}`, detail));
+        reject(new CliTerminatedError("killed", `${programName} was killed by ${signal}`, detail));
       } else if (code !== null && code !== 0) {
         const tail = stderr || stdoutAll.trim();
-        reject(new Error(`claude exited ${code}${tail ? `: ${tail.slice(-1000)}` : ""}`));
+        reject(new Error(`${programName} exited ${code}${tail ? `: ${tail.slice(-1000)}` : ""}`));
       } else {
         resolve(stdoutAll);
       }
@@ -637,7 +639,7 @@ export async function* streamLines(
 
 /** A stream of lines for a child's stdin. Lines pushed while nobody is reading
  *  wait in order; end() finishes the stream after them. */
-class LineFeed implements AsyncIterable<string> {
+export class LineFeed implements AsyncIterable<string> {
   private lines: string[] = [];
   private ended = false;
   private wake: (() => void) | null = null;
@@ -671,7 +673,7 @@ class LineFeed implements AsyncIterable<string> {
   }
 }
 
-function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+export function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return value != null && typeof (value as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === "function";
 }
 

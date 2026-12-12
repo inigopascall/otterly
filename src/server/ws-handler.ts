@@ -4,7 +4,8 @@
 
 import type { WebSocketServer, WebSocket } from "ws";
 import crypto from "crypto";
-import { ClaudeEngine } from "../engine.js";
+import type { ClaudeEngine } from "../engine.js";
+import { makeEngine } from "./engine-factory.js";
 import { Session } from "../session.js";
 import type { EngineOptions, AgentEvent } from "../types.js";
 import { apiSessions } from "./session-store.js";
@@ -58,10 +59,7 @@ export function attachWsHandler(wss: WebSocketServer, ctx: { workingDir: string 
       session: null,
       // No `tools` option is set, so Claude's built-in tools are off for every
       // session (buildCLICommand in engine.ts), matching the OpenAI route.
-      engine: new ClaudeEngine({
-        cwd: ctx.workingDir,
-        permissionMode: "bypassPermissions",
-      }),
+      engine: makeEngine(),
       isAlive: true,
     };
 

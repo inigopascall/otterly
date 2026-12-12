@@ -8,7 +8,8 @@ verified_by: workhorse
 ## 0. Document Purpose
 
 This document orients an AI/engineer working on this fork of **Otterly** — an
-OpenAI-compatible HTTP shim over the Claude Code CLI. It describes the
+OpenAI-compatible HTTP shim over the Claude Code CLI (or, optionally,
+Antigravity's `agy`). It describes the
 architecture, the security model, and the request paths. Read §1–§2 for
 orientation, §3 onward for file-level detail.
 
@@ -18,15 +19,17 @@ orientation, §3 onward for file-level detail.
 
 **What Otterly is:** a local server that speaks the OpenAI API. Clients like
 **AiderDesk** and **Cherry Studio** send standard OpenAI chat-completion
-requests; Otterly fulfils them by driving a locally installed,
-already-authenticated Claude Code. This uses a **flat-rate subscription**
+requests; Otterly fulfils them by driving the selected signed-in CLI. This uses a **flat-rate subscription**
 instead of per-token API rates.
 
-**Transport:** the `claude` CLI on PATH, and nothing else. Otterly refuses to
-start without it (§5).
+**Transport:** by default the `claude` CLI on PATH; verified startup requires a
+discoverable `claude` or `claude-code` that passes the isolation probe (§5).
+`verifyCli: false` skips the check. `OTTERLY_ENGINE=agy` (CLI server) or
+`startApiServer({ engine: "agy" })` (embedded) switches the whole process to
+Antigravity's `agy` instead. There is no per-request routing (§5).
 
 **Behaviour:**
-- Each run is one `claude -p --input-format stream-json --output-format
+- With Claude, each run is one `claude -p --input-format stream-json --output-format
   stream-json` process. The conversation is written to its stdin as stream-json
   user messages, so large prompts never hit `E2BIG` ("argument list too long").
 - Streaming emits incremental text deltas; the final consolidated block is
@@ -34,13 +37,13 @@ start without it (§5).
 - A function-calling bridge converts the model's tool-call intent into OpenAI
   `tool_calls`, so clients drive tool execution. With `OTTERLY_NATIVE_TOOLS=1`,
   an eligible streamed request gives the model the client's tools natively
-  instead (§13).
+  instead, on either engine (§13).
 - Every run is isolated unless the caller opts in (§2).
-- The CLI runs with `--include-partial-messages --thinking-display summarized`, so
+- The Claude CLI runs with `--include-partial-messages --thinking-display summarized`, so
   the model's summarised thinking and its reply arrive as `stream_event` lines
   while they are generated. Streamed responses relay them as
   `reasoning_content` and `content` chunks (§11).
-- When `clientToolCalls` is enabled, unexpected native tool inventory or activity
+- With Claude, when `clientToolCalls` is enabled, unexpected native tool inventory or activity
   is rejected; a native `tool_use` block is rejected as soon as it starts. A
   non-streamed request gets HTTP 502; a streamed one has its connection dropped
   so the client retries (§11).
@@ -49,7 +52,8 @@ start without it (§5).
 
 ## 2. Security Posture
 
-- **Isolation** — `buildCLICommand` in `engine.ts` gives every run:
+- **Isolation** — for Claude, `buildCLICommand` in `engine.ts` gives every run
+  (agy has its own isolation, §5):
   - `--tools ""`: no built-in tools, including any a later Claude Code release adds;
   - `--disallowedTools "*"`: a deny rule matching every tool, whatever its source;
   - `--safe-mode`: no CLAUDE.md, hooks, plugins, skills, MCP servers or auto memory;
@@ -61,13 +65,13 @@ start without it (§5).
   (named built-ins, or `["default"]` for Claude Code's default set), which drops
   `--disallowedTools "*"`, or with `mcpServers`, which also drops `--safe-mode`,
   because safe mode stops servers named in `--mcp-config` from loading.
-- **Startup check** — before listening, the server runs `verifyClaudeCLI()`: one
+- **Startup check** — with Claude, before listening, the server runs `verifyClaudeCLI()`: one
   start of the CLI with the default flags and a user message marked
   `shouldQuery: false`, which the CLI records without calling the model, so it
   costs nothing. The server refuses to start if the CLI is missing, exits
   non-zero, or reports any tool or MCP server in its `system/init` message.
   `verifyCli: false` on `startApiServer` skips the check; the tests use it.
-- **Native tool activity** — with `clientToolCalls`, unexpected native
+- **Native tool activity** — with Claude and `clientToolCalls`, unexpected native
   inventory/activity is rejected as soon as it appears: HTTP 502 for a
   non-streamed request, a dropped connection for a streamed one. This is
   detection, not a pre-execution sandbox. `maxTurns` is forwarded to the CLI.
@@ -100,10 +104,12 @@ start without it (§5).
 | `src/events.ts` | Claude NDJSON → `AgentEvent` parser (`text_delta`, `thinking_delta`) |
 | `src/session.ts` | Multi-turn `Session`: one CLI process per conversation (used by `/ws`) |
 | `src/permissions.ts` | `wrapPermissionHandler`, `READONLY`, `AUTOPILOT` |
-| `src/server/engine-factory.ts` | `makeEngine()` — the engine every HTTP route uses; tests replace it |
+| `src/server/engine-factory.ts` | `makeEngine()` — the engine every HTTP inference route and `/ws` uses (Claude or agy, per process); tests replace it |
 | `src/server/routes-openai.ts` | `/v1/chat/completions`; sets `clientToolCalls` |
 | `src/server/ws-handler.ts` | `/ws` sessions |
-| `src/server/models.ts` | Model catalog |
+| `src/server/models.ts` | Static Claude catalog and active-engine catalog selector |
+| `src/agy.ts` / `src/agy/` | Antigravity adapter, native client tools, startup checks and catalog discovery |
+| `src/server/agy-quota.ts` | Antigravity quota and inference holds |
 | `src/server/openai-compat.ts` | OpenAI translation and the tool bridge |
 | `src/server/sse-stream.ts` | `SseStream`: the SSE chunks of one streamed completion |
 | `src/server/tool-call-stream.ts` | `ToolCallStreamer, reconcileStreamedCalls`: live tool calls |
@@ -120,7 +126,8 @@ start without it (§5).
     otterly serve -p 11435 -d /path/to/project
 
 With no `-d`, the server uses an empty scratch directory under the system temp
-folder (`SCRATCH_DIR`). In a client (e.g. AiderDesk), add an OpenAI-Compatible
+folder (`SCRATCH_DIR`). The agy transport ignores this directory and uses a
+fresh one per run (§5). In a client (e.g. AiderDesk), add an OpenAI-Compatible
 provider with base URL `http://localhost:11435/v1`.
 
 `-H`/`--host <address>` sets the interface the server listens on, e.g.
@@ -129,12 +136,17 @@ server listens on all interfaces.
 
 ---
 
-## 5. Transport and the Claude CLI
+## 5. Transport
+
+Use one server engine per process, including when embedding Otterly. The
+explicit `claude` library export remains a Claude client.
+
+### Claude CLI
 
 - **Finding the CLI** — `findClaudeCLI()` looks for `claude`, then `claude-code`,
   on PATH, and caches its path and `--version` output. The startup banner's
-  `Claude CLI` line shows both. There is no other transport: without a CLI,
-  every run fails with `SDK_NOT_FOUND`.
+  `Claude CLI` line shows both. Without a CLI,
+  every Claude run fails with `SDK_NOT_FOUND`.
 - **One-shot runs** (`/v1/chat/completions`, `/api/run`, `/api/stream`, Ollama
   routes) use `run()`/`stream()`: one user message, and stdin is closed when its
   `result` arrives.
@@ -158,11 +170,43 @@ server listens on all interfaces.
   `--thinking-display` is absent from the official CLI reference, so it is the
   flag most likely to change; the suite checks it.
 
+### Antigravity (`agy`)
+
+Set `OTTERLY_ENGINE=agy` for the CLI server, or `startApiServer({ engine: "agy" })`
+when embedded. The choice is process-wide; there is no per-request routing.
+
+- **Fit** — the agy adapter plugs into the shared engine, `Session` and tool
+  bridge, including native client-tool mode (§13).
+- **Isolation** — each run uses a fresh working directory, ignoring the caller's.
+  An agent file requests no tools and adds the caller's instructions on top of
+  Google's built-in prompt. Strict deny-all settings are the execution guard,
+  because agy still advertises its full built-in tool list at `init` even when
+  isolated; that list is an inventory, not a permissions grant. The agent and
+  strict mode are verified in each run. Ordinary mode rejects tool steps except
+  internal task bookkeeping. In native client-tool mode, a client-tool step must
+  end refused; internal resource tools are tolerated (see `AGY_INTERNAL_TOOLS`).
+- **Finding the CLI** — `OTTERLY_AGY_BIN` is authoritative when set. Otherwise
+  Otterly looks on PATH, then at `~/.local/bin/agy`.
+- **Startup** — verified startup checks the binary, models and quota, then
+  makes one real model call to verify that inference works under isolation.
+  `verifyCli: false` skips quota validation and the model probe, but still
+  attempts binary and model discovery.
+- **Catalog** — `agy models` is the source of truth. The first listed model is
+  the default. The catalog refreshes in the background, and the last good one is
+  kept if a refresh fails.
+- **Output** — agy gives no thinking text, and `xhigh` can be silent for a long
+  time. A suffix on the model ID wins over `reasoning_effort`.
+- **Conversations** — agy saves conversations itself. After a one-shot run or
+  `Session` ends, Otterly attempts to delete the reported ID in the background
+  if that run created the conversation. Resumed conversations are left untouched.
+
 ## 6. Deploying to the zbook
 
-The zbook runs Otterly as the systemd user units `otterly@airship` (127.0.0.1:11445) and
-`otterly@iwd` (127.0.0.1:11446), each from one of two clones of this repository; which clone a
-unit runs is set per unit. How to tell, how to deploy, and how to upgrade the `claude` CLI
+The zbook runs three systemd user units: `otterly@airship` (127.0.0.1:11445),
+`otterly@iwd` (127.0.0.1:11446), and `otterly@google` (127.0.0.1:11447),
+with the Google unit using `OTTERLY_ENGINE=agy` and native client tools on.
+Each runs from one of two clones of this repository; which clone a unit runs is
+set per unit. How to tell, how to deploy, and how to upgrade the `claude` CLI
 there: KB `Ops/zbook-stack/31-otterly-and-9router-fork.md`.
 
 ## 7. Running tests
@@ -173,9 +217,8 @@ Run the Vitest that `package.json` pins, from the repo's own `node_modules`:
 pnpm exec vitest run
 ```
 
-`vitest.config.ts` sets `OTTERLY_DISABLE_CLAUDE_CLI=1`, which makes
-`findClaudeCLI()` return null, so the default suite never spawns a real
-`claude`. Tests fake the CLI by injecting a query function: with
+The default test configuration disables discovery of both installed CLIs.
+Tests fake the CLI by injecting a query function: with
 `setQueryFnForTests()`, as the server tests do, or as the second argument of
 `new ClaudeEngine()`. `tests/cli-transport.test.ts` drives the stdin/stdout
 protocol against `tests/fixtures/fake-claude.mjs`.
@@ -188,6 +231,13 @@ upgrade (§5):
 
 ```
 pnpm exec vitest run --config vitest.cli.config.ts
+```
+
+The **agy suite** is independent of both. It is real: it needs a signed-in `agy`
+CLI and uses the account's allowance.
+
+```
+pnpm run test:agy
 ```
 
 ## 8. Request tracing
@@ -206,8 +256,8 @@ containing:
 | File | Contents |
 |---|---|
 | `request.json` | The OpenAI request body as received |
-| `command.txt` | The exact `claude` command line, shell-quoted |
-| `prompt.txt` | Every stream-json line written to the CLI's stdin, in order: user messages and answers to permission requests |
+| `command.txt` | The exact CLI command line (`claude` or `agy`), shell-quoted |
+| `prompt.txt` | Every stream-json line written to the CLI's stdin, in order: user messages and answers to permission requests; agy puts the caller's system prompt in `agent.md` and traces that alongside stdin user messages |
 | `run-result-event.txt` | Text carried by the `result` line |
 | `run-text-blocks.txt` | Concatenation of every assistant text block |
 | `run-text-deltas.txt` | Concatenation of every streamed delta |
@@ -252,7 +302,7 @@ Log messages worth grepping: `run_text_sources`, `cli_spawn`, `cli_stdout`,
 the `attempt` number. `cli_api_error` records an API failure reported by the
 CLI (overload, rate limit, safeguard refusal) with its `apiErrorStatus` and the
 CLI text. A 429 whose text names the spend limit also starts the Fable
-spend-limit hold (§12). For an exact `result.is_error === true` and
+spend-limit hold (§12). With Claude, for an exact `result.is_error === true` and
 `api_error_status === 429`, structured-429 recovery applies to the OpenAI HTTP
 route: non-streamed requests get HTTP 429 and streamed requests are dropped to
 trigger one retry (§11) regardless of the result wording; other status handling is
@@ -273,7 +323,9 @@ A Claude run is stopped in either of two cases:
 
 - **No output for 5 minutes** (the idle limit). The CLI prints the model's
   thinking and its reply as they are generated, so silence means the run
-  has stopped making progress.
+  has stopped making progress. With agy this is a poor predictor: it prints no
+  thinking, so a long silence at high effort may be legitimate rather than a
+  stall (§5); the same idle limit still applies.
 - **45 minutes in total** (the hard cap), however much output there is.
 
 Override either, in seconds:
@@ -331,20 +383,22 @@ With tracing on, `cli_timing` records each run's `firstLineMs`, `maxGapMs` and
 
 One-shot `/v1/chat/completions` requests default to `medium` reasoning effort.
 `reasoning_effort` accepts `low`, `medium`, `high`, `xhigh`, or `max`, which the
-CLI receives unchanged. The OpenAI values `none` and `minimal` are forwarded as
-`low`, the CLI's lowest level. Any other value returns HTTP 400. The CLI
+Claude CLI receives unchanged. The OpenAI values `none` and `minimal` are forwarded as
+`low`, the CLI's lowest level. Any other value returns HTTP 400. With Claude, the CLI
 receives the selected value as `--effort`, visible in each trace's
-`command.txt`. Reused sessions retain their construction options. Covered by
+`command.txt`. Reused sessions retain their construction options. With agy, an
+effort suffix on the model ID selects the effort and suppresses `--effort`;
+`reasoning_effort` is still validated (§5). Covered by
 `tests/server/reasoning-effort.test.ts`.
 
 ## 11. Streamed responses
 
-A streamed `/v1/chat/completions` response (`SseStream` in `sse-stream.ts`)
-opens with a `role: "assistant"` chunk, then sends the model's thinking as
-`delta.reasoning_content` and its reply as `delta.content` as they are
-generated. The last chunk carries `finish_reason` and `usage`, followed by
-`data: [DONE]`. After 5 s without a write, a `: keepalive` comment is sent.
-AiderDesk shows `reasoning_content` as its collapsible thinking block.
+A streamed `/v1/chat/completions` response opens with an assistant-role chunk
+and streams the reply as `delta.content`. Claude also supplies model thinking
+text, which AiderDesk shows in its collapsible `reasoning_content` block. agy
+supplies no model thinking text; either engine can still carry an Otterly retry
+notice in `reasoning_content`. Keepalive comments keep the stream open during
+silence; a normal finish carries `finish_reason` and `usage`, then `[DONE]`.
 
 With client `tools`, the reply is classified as it arrives
 (`ToolCallStreamer`): prose streams as `content`; in a reply that is a
@@ -362,9 +416,12 @@ reply is then parsed as in the non-streamed path, and that parse decides:
 Clients on the AI SDK, AiderDesk among them, retry a dropped connection and
 discard the partial reply; they do not retry an HTTP error, an in-stream
 error, or a stream that ends with `finish_reason: "length"`. Otterly therefore
-drops the connection for an unparseable or unconfirmed tool call, a native
-tool call, the idle limit and an exact structured 429 CLI result, and sends an
-in-stream error for everything else. A native reply stopped by the safety
+can drop the connection for an unparseable or unconfirmed tool call,
+unexpected native tool activity, an idle timeout, or an upstream usage-limit
+failure during the run. Claude signals the latter via a structured 429 result;
+agy reports exhaustion in its error text. A later request that hits an active
+quota hold gets HTTP 429 before the stream opens (§12). Failed agy init
+isolation checks yield an in-stream error, not a retry. A native reply stopped by the safety
 classifier is dropped too, except on the last permitted attempt, when it ends
 normally with a note (§13). The retry's reasoning opens with a notice
 such as `⚠️ Otterly: the previous attempt … (attempt 2)`; the console shows
@@ -397,6 +454,10 @@ Non-streamed tool requests are buffered, and fail with HTTP 502 as in §2.
 
 ## 12. Subscription quota
 
+`GET /api/quota` uses the same Bearer key as inference when `OTTERLY_API_KEY`
+is configured. The hold applies to HTTP inference, not `/ws`. The details
+below describe Claude unless marked otherwise.
+
 `GET /api/quota` reports the 5-hour and weekly usage of the Claude subscription
 that the `claude` CLI is logged in to (`QuotaTracker` and its singleton `quota`
 in `server/quota.ts`). The body has the shape of Anthropic's own usage
@@ -404,10 +465,9 @@ endpoint: `five_hour` and `seven_day`, each with `utilization` as a percentage
 (0-100) and `resets_at` as ISO-8601, `limits` and `extra_usage` when
 `claude /usage` supplied them, plus an `otterly` key holding `source`,
 `observed_at`, `status`, `limited_until`, `live_error`, `config_dir` and
-`account`. The answer is always HTTP 200; with no data it holds only
-`otterly`, with `source: "none"`. When `OTTERLY_API_KEY` is set, the route
-needs the bearer token, as the POST routes do, because it names the account;
-the other GET routes stay open.
+`account`. An authorized request returns HTTP 200 even with no data: in
+that case it holds only `otterly`, with `source: "none"`. The other GET
+routes stay open.
 
 **Every figure comes from the `claude` CLI.** Otterly reads none of the CLI's
 files, contacts no Anthropic address, and never identifies itself as the CLI.
@@ -514,7 +574,20 @@ four paths as `{"error":…}`. `/ws` is unaffected.
 ISO-8601, while it lasts, and `null` otherwise. Covered by
 `tests/server/usage-limit-route.test.ts` and `tests/server/quota.test.ts`.
 
+**agy quota.** The entry point is `src/server/agy-quota.ts`. Its usage source is
+`agy usage --json`, not `/usage` typed into a prompt. Every group is exposed;
+the optional time-window aliases and the inference gate use the first group
+whose name starts with Gemini, or the first group otherwise. A run reporting
+exhaustion or an exhausted active bucket in that group starts a hold. The hold
+lasts until the latest reset among the exhausted buckets, or a short fallback when no
+future reset is known. A report requested after the hold began can clear it
+early if every bucket in the primary group has room. Held HTTP inference gets
+429 with `Retry-After`.
+
 ## 13. Native client-tool mode
+
+Both engines support it. What follows describes Claude; how agy differs is
+at the end of this section.
 
 Off unless the server runs with `OTTERLY_NATIVE_TOOLS=1` (`nativeTools` on
 `startApiServer`). For an eligible request it replaces the text instruction of
@@ -635,178 +708,71 @@ and `tests/server/native-tools-route.test.ts`; in the CLI suite,
 `tests-cli/native-client-tools.test.ts` runs the startup check against the real
 CLI, at no cost.
 
+### With agy
+
+agy shares Claude's native response path by emitting Claude-shaped lines that
+`NativeTurnReader` consumes. Real init verifies the agent and strict mode;
+client steps are refused and matched to `PreToolUse` hook records, with the
+placeholder log also checked. A synthesized inventory is not evidence. Claude's
+`max_tokens` and refusal stop handling does not carry over, since the adapter
+emits `tool_use` or `end_turn`.
+
+Start reading at `src/agy/native.ts`. What differs is how the tools reach the
+model and how the calls are caught.
+
+- **How the tools reach the model.** The route's placeholder server goes into a
+  workspace MCP config in the run directory, with every tool marked eager;
+  without that the model gets only a generic wrapper and no schemas. The agent
+  file still lists no tools, because naming MCP tools there stops agy from
+  starting. The model sees tool `x` as `mcp_c_x`, so the flattened history uses
+  that name for agy. agy's `init` never lists MCP tools, so the inventory cannot
+  be checked there; each run checks the agent and strict mode, and every tool
+  step, instead.
+- **How the calls are caught.** A `PreToolUse` hook records each call and
+  denies client-tool calls. A `PreInvocation` hook ends the turn before the model call that
+  follows a call to a client tool, so the turn stops at its calls. agy's own
+  task and resource tools stay visible to the model; a call to one is denied
+  by the hook and ignored by the adapter, and the turn goes on.
+- **Startup** with `verifyCli` makes one more real model call: it offers a
+  single probe tool and passes only when exactly that call comes back with the
+  value it asked for and nothing reached the placeholder.
+- `Session` and `/ws` never use the mode, as with Claude.
+
+Traps:
+
+- **A silent tool budget.** agy drops tool definitions once their total size
+  passes a budget, largest first, with no signal anywhere; a dropped tool simply
+  does not exist for the model. So Otterly fits the offered tools under a cap
+  with a margin: descriptions are cut first, then the description annotations
+  inside parameter schemas, never types, enums, required lists or a parameter
+  that happens to be named `description`. The Tool reference in the agent file carries only the omitted description
+  continuations and removed parameter notes. The fitted tool list still carries
+  the retained text and schemas; the reference does not repeat them.
+- **Only the hook has the full arguments.** The stream's tool steps trim long
+  string values. Arguments are read from the hook log; the stream's steps are
+  only matched against it, one for one, in order.
+- **`toolSummary`.** agy adds this argument to every call. Otterly removes it,
+  so a tool that declares a parameter of that name is ineligible.
+- **A failing hook fails open.** If `PreToolUse` fails, the deny-all settings
+  rule (`mcp(*)`) still refuses the call, and its missing record makes the steps
+  and records disagree, which drops the stream for a retry; anything that did
+  reach the placeholder is caught by the route's count, as for Claude. If
+  `PreInvocation` fails, non-whitespace reply text after a client step drops
+  the stream for a retry within the cap; absence of such text does not prove the
+  hook ran.
+
+The traces gain the run's MCP config and the hook log.
+
 **On the zbook** the mode is a trial switched per instance (`otterly@iwd`,
 `otterly@airship`) by `~/code/iwd/9router/zbook/native-trial.sh`
-(`@code/9router/zbook/README.md`).
+(`@code/9router/zbook/README.md`). `otterly@google` runs native mode always on,
+set in its environment file.
 
 ## Verify
 
 Run from the Z-Book. Expected values follow `#`.
 
 ```bash
-cd /home/inigo/code/iwd/otterly
-grep -c 'export const DEFAULT_TIMEOUT_MS = 45 \* 60 \* 1000' src/engine.ts       # 1
-grep -c 'export const DEFAULT_IDLE_TIMEOUT_MS = 5 \* 60 \* 1000' src/engine.ts   # 1
-grep -c 'export const PROGRESS_INTERVAL_MS = 30 \* 1000' src/engine.ts           # 1
-grep -c 'export const CLI_BACKSTOP_MS = 60 \* 1000' src/engine.ts                # 1
-grep -c '"cli_progress"' src/engine.ts                                           # 1
-grep -c 'cli-stdout.live.ndjson' src/engine.ts                                   # 1
-grep -c 'parts.push("--effort"' src/engine.ts                                    # 1
-grep -F -c 'export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];' src/engine.ts # 1
-grep -F -c 'options.effort = (effort ?? "medium") as EngineOptions["effort"];' src/server/routes-openai.ts # 1
-grep -F -c 'new Map<string, string>([["none", "low"], ["minimal", "low"]])' src/server/routes-openai.ts # 1
-grep -F -c 'reasoning_effort?: string;' src/server/openai-compat.ts          # 1
-grep -F -c 'reasoning_effort must be one of:' src/server/routes-openai.ts     # 1
-grep -F -c 'reasoning-effort.test.ts' AGENTS.md                              # 2
-grep -c 'idle-timeout' src/cli.ts                                                # 1 or more
-grep -c 'OTTERLY_IDLE_TIMEOUT' src/cli.ts                                        # 1 or more
-grep -c 'killAllChildren' src/cli.ts                                             # 1 or more
-grep -F -c '(default: 2700)' src/cli.ts                                          # 2
-grep -F -c '(default: 300)' src/cli.ts                                           # 1
-grep -c '504: "timeout_error"' src/server/openai-compat.ts                       # 1
-grep -c 'settleResponse' src/server/index.ts                                     # 1 or more
-grep -c '499' src/server/index.ts                                                # 1 or more
-grep -F -c 'parts.push("--include-partial-messages", "--thinking-display", "summarized");' src/engine.ts # 1
-grep -F -c 'export async function* streamLines' src/engine.ts                    # 1
-grep -F -c 'type: "thinking_delta"' src/events.ts                               # 1
-grep -F -c 'streamLines(cmd' src/engine.ts                                       # 1
-test -e src/cursor-engine.ts || test -e src/cursor-events.ts || echo absent      # absent
-grep -rlE 'cursor-agent|CursorEngine|getBackend|setBackend|bwrap' src tests | wc -l # 0
-grep -F -c 'OTTERLY_DISABLE_CLAUDE_CLI: "1"' vitest.config.ts                    # 1
-grep -F -c 'reasoning_content: text' src/server/sse-stream.ts                    # 1
-grep -F -c 'export const KEEPALIVE_MS = 5000;' src/server/sse-stream.ts          # 1
-grep -F -c 'this.response.destroy();' src/server/sse-stream.ts                   # 1
-grep -F -c 'export function reconcileStreamedCalls' src/server/tool-call-stream.ts # 1
-grep -F -c 'export const RETRY_NOTICE_TTL_MS = 60 * 60 * 1000;' src/server/retry-notice.ts # 1
-grep -F -c 'export const MAX_ATTEMPTS = 2;' src/server/retry-notice.ts            # 1
-grep -F -c 'const MAX_RECORDS = 1000;' src/server/retry-notice.ts                 # 1
-grep -F -c 'export function settleAttempt' src/server/retry-notice.ts             # 1
-grep -rlE 'recordDrop|dropCount|clearDrop' src tests | wc -l                       # 0
-grep -F -c 'if (parsed.fingerprint) settleAttempt(parsed.fingerprint, res, outcome);' src/server/index.ts # 1
-grep -F -c 'async function dropForRetry' src/server/routes-openai.ts              # 1
-grep -F -c 'if (failedBefore + 1 >= MAX_ATTEMPTS) {' src/server/routes-openai.ts  # 1
-grep -F -c 'if (failedAttempts(fingerprint) >= MAX_ATTEMPTS) {' src/server/routes-openai.ts # 1
-grep -F -c '"retry_cap_reached"' src/server/routes-openai.ts                      # 1
-grep -F -c '"request_refused_after_failures"' src/server/routes-openai.ts         # 1
-grep -F -c 'markFailure(this.response, message);' src/server/sse-stream.ts        # 1
-grep -F -c 'markFailure(this.response, reason ?? "was dropped");' src/server/sse-stream.ts # 1
-grep -F -c 'the previous attempt' src/server/retry-notice.ts                     # 1
-grep -F -c '"stream_dropped_for_retry"' src/server/routes-openai.ts              # 1
-grep -F -c 'err.code === "NATIVE_TOOL_CALL"' src/server/routes-openai.ts         # 1
-grep -F -c 'err instanceof CliUsageLimitError' src/server/routes-openai.ts       # 1
-grep -F -c 'export const DEFAULT_TRACE_RETENTION_DAYS = 7;' src/server/trace.ts   # 1
-grep -F -c 'export const LOG_ROTATE_BYTES = 50 * 1024 * 1024;' src/server/trace.ts # 1
-grep -F -c 'OTTERLY_TRACE_RETENTION_DAYS' src/server/trace.ts                     # 2
-grep -F -c 'startTraceRetention();' src/server/index.ts                          # 1
-grep -F -c 'cli-stdout.ndjson' src/engine.ts                                     # 0
-grep -F -c '"sse-out.tsv"' src/server/sse-stream.ts                              # 1
-grep -F -c '"dropped_for_retry"' src/server/settle.ts                            # 2
-grep -F -c '"request_fingerprint"' src/server/routes-openai.ts                   # 1
-grep -F -c '"cli_api_error"' src/engine.ts                                       # 1
-grep -F -c 'raw.is_error === true' src/engine.ts                                  # 1
-grep -F -c 'opts.structured429ForOpenAI === true && apiStatus === 429' src/engine.ts # 1
-grep -F -c 'structured429ForOpenAI?: boolean;' src/types.ts                       # 1
-grep -F -c 'structured429ForOpenAI: true,' src/server/routes-openai.ts           # 1
-grep -F -c 'abortController.signal.reason === err' src/engine.ts                  # 1
-grep -c 'anthropic-ai/claude-code' package.json                                  # 0
-grep -rlE 'resolveSDK|CLAUDE_BUILTIN_TOOLS|customSystemPrompt' src tests | wc -l # 0
-grep -F -c 'parts.push("--tools", tools.join(","));' src/engine.ts               # 1
-grep -F -c 'parts.push("--disallowedTools", "*");' src/engine.ts                 # 1
-grep -F -c 'parts.push("--permission-prompt-tool", "stdio");' src/engine.ts      # 1
-grep -F -c 'export const TESTED_CLAUDE_CLI_VERSION = "2.1.331";' src/engine.ts   # 1
-grep -F -c 'export function setQueryFnForTests' src/engine.ts                    # 1
-grep -F -c 'await verifyClaudeCLI()' src/server/index.ts                         # 1
-grep -F -c '"test:cli": "vitest run --config vitest.cli.config.ts"' package.json # 1
-test -f tests-cli/claude-cli.test.ts && echo present                             # present
-test -f tests/fixtures/fake-claude.mjs && echo present                           # present
-grep -F -c 'req.method === "GET" && path === "/api/quota"' src/server/index.ts   # 1
-grep -A4 'path === "/api/quota"' src/server/index.ts | grep -c 'checkAuth(req, ctx)' # 1
-grep -F -c 'await quota.refreshLimit(ctx.workingDir)' src/server/index.ts        # 1
-grep -F -c 'jsonResponse(res, 200, await quota.snapshot({ refresh: url.searchParams.get("refresh") === "1", cwd: ctx.workingDir }));' src/server/index.ts # 1
-grep -F -c 'if (t === "rate_limit_event") quota.recordRateLimitEvent(obj.rate_limit_info);' src/engine.ts # 1
-grep -rnE 'credentials\.json|\.claude\.json|api\.anthropic\.com|oauth|User-Agent' src | wc -l # 0
-grep -rn 'limit-reset' src | wc -l                                               # 0
-grep -cE 'readFile|fetch\(' src/server/quota.ts                                  # 0
-grep -F -c 'return [cli, "-p", "/usage", "--output-format", "stream-json", "--verbose", "--safe-mode", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"];' src/server/quota.ts # 1
-grep -F -c 'return [cli, "auth", "status"];' src/server/quota.ts                 # 1
-grep -F -c 'run: (argv, o) => spawnWithAbort(argv, { cwd: o.cwd, timeoutMs: o.timeoutMs }),' src/server/quota.ts # 1
-grep -F -c 'const LIMIT_WINDOWS = new Map([["session", "five_hour"], ["weekly_all", "seven_day"]]);' src/server/quota.ts # 1
-grep -F -c 'organization: stringField(value, "orgName"),' src/server/quota.ts    # 1
-grep -F -c 'async refreshLimit(cwd?: string): Promise<UsageLimit | null>' src/server/quota.ts # 1
-grep -F -c 'this.limit.generation !== generation' src/server/quota.ts             # 1
-grep -F -c 'Number.isFinite(window.utilization)' src/server/quota.ts             # 2
-grep -F -c 'Math.round(fraction * 10_000) / 100' src/server/quota.ts             # 1
-grep -F -c 'const EVENT_WINDOWS = ["five_hour", "seven_day"];' src/server/quota.ts # 1
-grep -F -c 'if (!recorded || (this.live && recorded.at <= this.live.at)) continue;' src/server/quota.ts # 1
-grep -F -c 'body[name] = { ...value, utilization: 0, resets_at: null };' src/server/quota.ts # 1
-grep -F -c 'export const LIVE_REUSE_MS = 5 * 60 * 1000;' src/server/quota.ts      # 1
-grep -F -c 'export const USAGE_MIN_INTERVAL_MS = 60 * 1000;' src/server/quota.ts  # 1
-grep -F -c 'export const LIVE_FAILURE_BACKOFF_MS = 60 * 1000;' src/server/quota.ts # 1
-grep -F -c 'export const USAGE_TIMEOUT_MS = 60 * 1000;' src/server/quota.ts       # 1
-grep -F -c 'export const ACCOUNT_REUSE_MS = 30 * 60 * 1000;' src/server/quota.ts  # 1
-grep -F -c 'export const AUTH_TIMEOUT_MS = 30 * 1000;' src/server/quota.ts        # 1
-grep -F -c 'this.deps.env.CLAUDE_CONFIG_DIR || join(this.deps.homeDir(), ".claude")' src/server/quota.ts # 1
-grep -cE 'writeFile|refresh_token|refreshToken' src/server/quota.ts              # 0
-grep -F -c 'host:             { type: "string",  short: "H" },' src/cli.ts       # 1
-grep -F -c 'host: values.host,' src/cli.ts                                       # 1
-grep -F -c 'server.listen({ port, host: opts.host }' src/server/index.ts          # 1
-test -f tests/server/quota.test.ts && echo 1                                      # 1
-test -f tests/server/quota-route.test.ts && echo 1                               # 1
-test -f tests/quota-event-tap.test.ts && echo 1                                   # 1
-grep -F -c 'export const LIMIT_HOLD_MS = 5 * 60 * 1000;' src/server/quota.ts      # 1
-grep -F -c 'private limit: { until: number; type: string; generation: number } | null = null;' src/server/quota.ts # 1
-grep -F -c 'if (this.eventStatus === "rejected") {' src/server/quota.ts          # 1
-grep -F -c 'resetsAt * 1000 : at + LIMIT_HOLD_MS,' src/server/quota.ts           # 1
-grep -F -c 'type: stringField(info, "rateLimitType") ?? "unknown",' src/server/quota.ts # 1
-grep -F -c 'retryAfterS: Math.max(1, Math.ceil((limit.until - now) / 1000)),' src/server/quota.ts # 1
-grep -F -c 'limited_until: limit ? isoFromEpoch(limit.until, 1) : null,' src/server/quota.ts # 1
-grep -F -c 'export const SPEND_LIMIT_HOLD_MS = 60 * 60 * 1000;' src/server/quota.ts # 1
-grep -F -c 'export function isFableModel(model: unknown): boolean {' src/server/quota.ts # 1
-grep -F -c 'recordRefusal(model: unknown, text: string): void {' src/server/quota.ts # 1
-grep -F -c 'extraUsageHasRoom(parsed.body.extra_usage)' src/server/quota.ts # 1
-grep -F -c 'if (apiStatus === 429) quota.recordRefusal(opts.model, text);' src/engine.ts # 1
-grep -F -c 'if (usageLimit && !usageLimit.modelFamily) {' src/server/index.ts # 1
-grep -F -c 'if (usageLimit?.modelFamily === "fable") {' src/server/index.ts # 1
-grep -F -c '&& isFableModel(model)) {' src/server/index.ts # 1
-grep -F -c 'const INFERENCE_PATHS = new Set(["/v1/chat/completions", "/api/run", "/api/stream", "/api/chat", "/api/generate"]);' src/server/index.ts # 1
-grep -F -c 'Claude usage limit reached (${limit.type}); resets at ${new Date(limit.until).toISOString()}.' src/server/index.ts # 1
-grep -F -c '"Retry-After": String(limit.retryAfterS)' src/server/index.ts         # 1
-grep -F -c '? { error: { message, type: "rate_limit_error", code: 429 } }' src/server/index.ts # 1
-awk '/sendAuthError\(res, format\)/{a=NR} /await quota\.refreshLimit\(ctx\.workingDir\)/{u=NR} /rateLimiter\.allow\(/{r=NR} END{print (a && a<u && u<r) ? "after auth, before the rate limiter" : "out of order"}' src/server/index.ts # after auth, before the rate limiter
-grep -c 'usageLimit' src/server/ws-handler.ts                                     # 0
-test -f tests/server/usage-limit-route.test.ts && echo present                   # present
-test -f tests/server/openai-streaming.test.ts && echo 1                            # 1
-test -f tests/server/routes.test.ts && echo 1                                     # 1
-test -f tests/engine-streaming.test.ts && echo 1                                   # 1
-grep -c 'pnpm dlx vites[t]' AGENTS.md                                            # 0
-grep -c '^pnpm exec vitest run' AGENTS.md                                        # 2
-grep -F -c '"vitest": "^3.0.0"' package.json                                     # 1
-git -C ~/.local/share/otterly-zbook/app remote get-url origin                   # /home/inigo/code/iwd/otterly
-grep -c 'otterly-zbook/app/dist/cli.js serve' ~/.config/systemd/user/otterly@.service # 1
-grep -h OTTERLY_PORT ~/.config/otterly/airship.env ~/.config/otterly/iwd.env | tr '\n' ',' | sed 's/,$//'   # OTTERLY_PORT=11445,OTTERLY_PORT=11446
-grep -c 'pnpm i [-]g' AGENTS.md                                                  # 0
-grep -F -c 'nativeTools: process.env.OTTERLY_NATIVE_TOOLS === "1",' src/cli.ts       # 1
-grep -F -c 'export function nativeToolsIneligible' src/server/native-tools.ts        # 1
-grep -F -c 'const NATIVE_TOOL_NAME = /^[A-Za-z0-9_-]{1,56}$/;' src/server/native-tools.ts # 1
-grep -F -c 'export const NATIVE_SERVER_NAME = "c";' src/server/native-tools.ts       # 1
-grep -F -c 'mkdtempSync(join(tmpdir(), "otterly-native-"))' src/server/native-tools.ts # 1
-grep -F -c -e '"--permission-prompts", "none",' -e '"--restricted",' -e '"--disable-slash-commands",' -e '"--no-session-persistence",' -e '"--include-hook-events",' src/engine.ts # 5
-grep -F -c 'function nativeClientToolFlags' src/engine.ts                            # 1
-grep -F -c 'export function checkNativeInit' src/engine.ts                           # 1
-grep -F -c 'class NativeTurnReader' src/engine.ts                                     # 1
-grep -F -c 'export function countToolCallsReceived' src/server/native-tools.ts       # 1
-grep -F -c 'export async function verifyNativeClientTools' src/server/native-tools.ts # 1
-grep -F -c 'async function handleNativeToolStream' src/server/routes-openai.ts       # 1
-grep -F -c '| "TOOL_ISOLATION"' src/errors.ts                                         # 1
-grep -F -c 'if (err instanceof AgentError && err.code === "TOOL_ISOLATION") return 502;' src/server/openai-compat.ts # 1
-grep -F -c 'console.log(`  Client tools  : ${clientToolsLine}`);' src/server/index.ts # 1
-test -f tests/native-tools.test.ts && test -f tests/engine-native-tools.test.ts && test -f tests/server/native-tools-route.test.ts && test -f tests-cli/native-client-tools.test.ts && echo present # present
-grep -F -c 'if (raw.subtype === "api_retry") return this.readApiRetry(raw);' src/engine.ts # 1
-grep -F -c '| "NATIVE_TURN_UNEXPECTED"' src/errors.ts                                # 1
-grep -F -c 'err.code === "NATIVE_TURN_UNEXPECTED") {' src/server/routes-openai.ts   # 2
-grep -F -c 'if (event.stopReason === "max_tokens") {' src/server/routes-openai.ts   # 1
-grep -F -c 'await complete("length", 0);' src/server/routes-openai.ts              # 1
-grep -F -c '"native_output_limit"' src/server/routes-openai.ts                     # 1
-grep -F -c 'unfinishedCalls?: string[];' src/types.ts                              # 1
-grep -F -c 'unfinishedCalls: [...this.open.values()].map((call) => call.name),' src/engine.ts # 1
+git -C ~/.local/share/otterly-zbook/app remote get-url origin # /home/inigo/code/iwd/otterly
+grep -Eq '^ExecStart=.*otterly-zbook/app/dist/cli\.js serve([[:space:]]|$)' ~/.config/systemd/user/otterly@.service # exit status 0, no output
 ```

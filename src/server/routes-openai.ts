@@ -14,6 +14,8 @@ import { log, logError, logDiag } from "./logger.js";
 import { metrics } from "./metrics.js";
 import { getDefaultModel } from "./models.js";
 import { makeEngine } from "./engine-factory.js";
+import { getAgyQueryFn } from "../agy/server.js";
+import { AGY_NATIVE_TOOL_PREFIX, agyNativeToolsIneligible } from "../agy/native.js";
 import {
   openaiToClaudeInput,
   claudeResultToOpenai,
@@ -476,7 +478,7 @@ export async function handleChatCompletions(
   // model the client's tools as real tools, which the CLI refuses to run
   // (handleNativeToolStream). Every other request takes the paths below.
   if (ctx.nativeTools) {
-    const reason = nativeToolsIneligible(body);
+    const reason = getAgyQueryFn() ? agyNativeToolsIneligible(body) : nativeToolsIneligible(body);
     if (reason === null) {
       if (finalSystemPrompt) options.systemPrompt = finalSystemPrompt;
       if (model) options.model = model;
@@ -957,9 +959,11 @@ async function handleNativeToolStream(
   const tools = body.tools || [];
   const toolNames = tools.map((t) => t.function.name);
   const offered = new Set(toolNames);
-  const prefixedNames = toolNames.map((name) => NATIVE_TOOL_PREFIX + name);
+  // agy shows tool x to the model as mcp_c_x; Claude as mcp__c__x.
+  const modelPrefix = getAgyQueryFn() ? AGY_NATIVE_TOOL_PREFIX : NATIVE_TOOL_PREFIX;
+  const prefixedNames = toolNames.map((name) => modelPrefix + name);
   // The history names each offered tool as the CLI shows it to the model.
-  const { prompt } = openaiToClaudeInput(body, { toolName: nativeHistoryName(toolNames) });
+  const { prompt } = openaiToClaudeInput(body, { toolName: nativeHistoryName(toolNames, modelPrefix) });
 
   const out = new SseStream(res, model, requestId);
   let files: NativeToolDir | null = null;

@@ -56,10 +56,11 @@ export function nativeToolsIneligible(body: OpenAIChatRequest): string | null {
 }
 
 /** Renames each offered tool `x` in the history to mcp__c__x, the name the
- *  model sees it under. Every other name is left as it is. */
-export function nativeHistoryName(toolNames: string[]): (name: string) => string {
+ *  model sees it under; `prefix` replaces mcp__c__ for an engine that names
+ *  the tools differently. Every other name is left as it is. */
+export function nativeHistoryName(toolNames: string[], prefix = NATIVE_TOOL_PREFIX): (name: string) => string {
   const offered = new Set(toolNames);
-  return (name) => (offered.has(name) ? NATIVE_TOOL_PREFIX + name : name);
+  return (name) => (offered.has(name) ? prefix + name : name);
 }
 
 /** A call name the CLI reported, as the client knows it. */

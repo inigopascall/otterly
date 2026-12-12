@@ -100,6 +100,7 @@ if (command === "serve") {
     requestTimeoutMs: timeoutMs(values["request-timeout"], "OTTERLY_REQUEST_TIMEOUT"),
     streamTimeoutMs: timeoutMs(values["stream-timeout"], "OTTERLY_STREAM_TIMEOUT"),
     idleTimeoutMs: timeoutMs(values["idle-timeout"], "OTTERLY_IDLE_TIMEOUT"),
+    engine: process.env.OTTERLY_ENGINE,
     nativeTools: process.env.OTTERLY_NATIVE_TOOLS === "1",
   }).then((handle) => {
     // Graceful shutdown on SIGTERM/SIGINT
