@@ -79,6 +79,14 @@ export function cliSemver(version: string): string {
   return m ? m[0] : "";
 }
 
+/** The error message for a maxTurns that is not a positive safe integer. */
+export const INVALID_MAX_TURNS = "maxTurns must be a positive safe integer";
+
+/** True when `value` is a positive safe integer, the only valid maxTurns. */
+export function isValidMaxTurns(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 /**
  * Build the argv for one `claude -p` run. The conversation itself is written
  * to the CLI's stdin as stream-json messages (see createCLIQueryFn), never
@@ -149,8 +157,8 @@ export function buildCLICommand(cliBin: string, opts: Record<string, unknown>): 
   if (tools.length === 0 && !mcp) parts.push("--disallowedTools", "*");
 
   if (opts.maxTurns !== undefined) {
-    if (typeof opts.maxTurns !== "number" || !Number.isSafeInteger(opts.maxTurns) || opts.maxTurns <= 0) {
-      throw new Error("maxTurns must be a positive safe integer");
+    if (!isValidMaxTurns(opts.maxTurns)) {
+      throw new Error(INVALID_MAX_TURNS);
     }
     parts.push("--max-turns", String(opts.maxTurns));
   }
@@ -1143,6 +1151,10 @@ class NativeTurnReader {
   /** How many more message_start lines may come: one, and one after each api_retry. */
   private startsAllowed = 1;
   private readonly open = new Map<number, { id: string; name: string; json: string }>();
+  /** Indices of every content block, of any type, started and not yet stopped. */
+  private readonly openBlocks = new Set<number>();
+  /** Every tool-use ID seen in this API attempt, finished calls included. */
+  private readonly seenToolIds = new Set<string>();
   private calls = 0;
   private stopReason: string | null = null;
   /** The usage the message's message_delta reported. */
@@ -1218,11 +1230,18 @@ class NativeTurnReader {
       case "content_block_start": {
         const block = ev.content_block && typeof ev.content_block === "object" ? ev.content_block as Record<string, unknown> : {};
         const blockType = typeof block.type === "string" ? block.type : "";
+        if (blockType !== "tool_use" && blockType.endsWith("tool_use")) {
+          throw this.violation(`the model started a ${blockType} block`, { name: block.name });
+        }
+        if (this.openBlocks.has(index)) throw this.unexpected(`a content block started at index ${index}, which is already open`);
+        this.openBlocks.add(index);
         if (blockType === "tool_use") {
-          this.open.set(index, { id: String(block.id ?? ""), name: String(block.name ?? ""), json: "" });
+          const id = String(block.id ?? "");
+          if (this.seenToolIds.has(id)) throw this.unexpected(`a tool call ID was used twice: ${id}`);
+          this.seenToolIds.add(id);
+          this.open.set(index, { id, name: String(block.name ?? ""), json: "" });
           return { events: [], consumed: true };
         }
-        if (blockType.endsWith("tool_use")) throw this.violation(`the model started a ${blockType} block`, { name: block.name });
         return pass;
       }
       case "content_block_delta": {
@@ -1233,6 +1252,7 @@ class NativeTurnReader {
         return { events: [], consumed: true };
       }
       case "content_block_stop": {
+        this.openBlocks.delete(index);
         const call = this.open.get(index);
         if (!call) return pass;
         this.open.delete(index);
@@ -1297,6 +1317,8 @@ class NativeTurnReader {
   private readApiRetry(raw: Record<string, unknown>): { events: AgentEvent[]; consumed: boolean } {
     const attempt = typeof raw.attempt === "number" ? raw.attempt : null;
     this.open.clear();
+    this.openBlocks.clear();
+    this.seenToolIds.clear();
     this.stopReason = null;
     this.usage = undefined;
     this.stoppedForTools = false;

@@ -454,3 +454,104 @@ describe("O2 a reply stopped by the safety classifier", () => {
     await expectAborted(refusalLines(), "NATIVE_TURN_UNEXPECTED");
   });
 });
+
+// Reader hardening: duplicate ids and duplicate open block indexes, plus
+// interleaved text and tool blocks that stay valid.
+
+/** Runs the engine, keeping every event yielded before any failure. */
+async function collect(lines: Line[]): Promise<{ events: AgentEvent[]; err: unknown; aborted: boolean }> {
+  const seen: Array<Record<string, unknown>> = [];
+  const events: AgentEvent[] = [];
+  let err: unknown = null;
+  try {
+    for await (const e of new ClaudeEngine({}, queryOf(lines, { seen })).stream("p", NATIVE)) events.push(e);
+  } catch (e) {
+    err = e;
+  }
+  return { events, err, aborted: (seen[0].abortController as AbortController).signal.aborted };
+}
+
+describe("D1 a tool id repeated by two different blocks in one attempt", () => {
+  it("throws NATIVE_TURN_UNEXPECTED and aborts when the first call completed and the second uses a distinct index", async () => {
+    const lines = [
+      init(), messageStart(),
+      toolStart(0, "toolu_dup", "mcp__c__read_files"), jsonDelta(0, '{"paths": ["/a"]}'), blockStop(0),
+      toolStart(1, "toolu_dup", "mcp__c__run_task"), jsonDelta(1, '{"prompt": "ls"}'), blockStop(1),
+      messageDelta("tool_use"), messageStop(),
+    ];
+    const { events, err, aborted } = await collect(lines);
+    expect(err).toBeInstanceOf(AgentError);
+    expect((err as AgentError).code).toBe("NATIVE_TURN_UNEXPECTED");
+    expect(aborted).toBe(true);
+    expect(callsOf(events).filter((c) => c.id === "toolu_dup")).toHaveLength(1);
+    expect(events.some((e) => e.type === "turn_stop")).toBe(false);
+  });
+});
+
+describe("D2 a block index opened twice at once", () => {
+  it.each<[string, Line[]]>([
+    ["two tool blocks", [toolStart(0, "toolu_a", "mcp__c__read_files"), toolStart(0, "toolu_b", "mcp__c__run_task")]],
+    ["a text block then a tool block", [blockStart(0, { type: "text", text: "" }), toolStart(0, "toolu_a", "mcp__c__read_files")]],
+    ["a tool block then a text block", [toolStart(0, "toolu_a", "mcp__c__read_files"), blockStart(0, { type: "text", text: "" })]],
+    ["a thinking block then a tool block", [blockStart(0, { type: "thinking", thinking: "" }), toolStart(0, "toolu_a", "mcp__c__read_files")]],
+  ])("throws NATIVE_TURN_UNEXPECTED and aborts for %s", async (_label, opening) => {
+    const { events, err, aborted } = await collect([init(), messageStart(), ...opening, messageDelta("end_turn"), messageStop()]);
+    expect(err).toBeInstanceOf(AgentError);
+    expect((err as AgentError).code).toBe("NATIVE_TURN_UNEXPECTED");
+    expect(aborted).toBe(true);
+    expect(callsOf(events)).toEqual([]);
+  });
+});
+
+describe("D3 interleaved text and tool blocks in one native turn", () => {
+  it("yields both calls and both text blocks from one interleaved native turn", async () => {
+    const lines = [
+      init(), messageStart(),
+      blockStart(0, { type: "text", text: "" }), textDelta(0, "First text."), blockStop(0),
+      toolStart(1, "toolu_a", "mcp__c__read_files"), jsonDelta(1, '{"paths": ["/a"]}'), blockStop(1),
+      blockStart(2, { type: "text", text: "" }), textDelta(2, "Second text."), blockStop(2),
+      toolStart(3, "toolu_b", "mcp__c__run_task"), jsonDelta(3, '{"prompt": "ls"}'), blockStop(3),
+      messageDelta("tool_use"), messageStop(), maxTurnsResult(),
+    ];
+    const { events, err, aborted } = await collect(lines);
+    expect(err).toBeNull();
+    expect(callsOf(events).map((c) => [c.name, c.id])).toEqual([
+      ["mcp__c__read_files", "toolu_a"],
+      ["mcp__c__run_task", "toolu_b"],
+    ]);
+    expect(deltasOf(events, "text_delta")).toEqual(["First text.", "Second text."]);
+    expect(events.some((e) => e.type === "error")).toBe(false);
+    expect(aborted).toBe(false);
+  });
+});
+
+describe("D4 boundaries that stay valid", () => {
+  it("accepts the same id and index again after an api_retry", async () => {
+    const lines = [
+      init(),
+      ...oneCallAttempt("toolu_same", "mcp__c__read_files", '{"paths": ["/a"]}'),
+      apiRetry(1),
+      ...oneCallAttempt("toolu_same", "mcp__c__read_files", '{"paths": ["/a"]}'),
+      maxTurnsResult(),
+    ];
+    const { events, err } = await collect(lines);
+    expect(err).toBeNull();
+    expect(callsOf(events).map((c) => [c.index, c.id])).toEqual([[0, "toolu_same"], [0, "toolu_same"]]);
+    expect(retriesOf(events)).toEqual([{ type: "turn_retry", attempt: 1 }]);
+    expect(events.some((e) => e.type === "error")).toBe(false);
+  });
+
+  it("accepts whitespace-only text after a tool block starts and before it completes", async () => {
+    const lines = [
+      init(), messageStart(),
+      toolStart(0, "toolu_a", "mcp__c__read_files"), jsonDelta(0, '{"paths": ['),
+      textDelta(0, " \n\t"),
+      jsonDelta(0, '"/a"]}'), blockStop(0),
+      messageDelta("tool_use"), messageStop(), maxTurnsResult(),
+    ];
+    const { events, err } = await collect(lines);
+    expect(err).toBeNull();
+    expect(callsOf(events)).toEqual([{ type: "client_tool_call", index: 0, id: "toolu_a", name: "mcp__c__read_files", argumentsJson: '{"paths": ["/a"]}' }]);
+    expect(events.some((e) => e.type === "error")).toBe(false);
+  });
+});

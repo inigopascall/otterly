@@ -120,7 +120,7 @@ export function pruneTraces(days = retentionDays(), now = Date.now()): number {
   let removed = 0;
   try {
     for (const entry of readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory() || !/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-.+$/.test(entry.name)) continue;
       const dir = join(root, entry.name);
       try {
         if (statSync(dir).mtimeMs < cutoff) {

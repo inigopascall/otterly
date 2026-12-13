@@ -1261,7 +1261,7 @@ function client(port: number): string {
       run:    JSON.stringify({ prompt:'What is 2 + 2?', options:{ maxTurns:1 } }, null, 2),
       stream: JSON.stringify({ prompt:'Write a haiku about coding', options:{ maxTurns:1 } }, null, 2),
       chat:   JSON.stringify({ model:'claude-sonnet-4-20250514', messages:[{ role:'user', content:'Hello! What can you do?' }], stream:false }, null, 2),
-      ws:     JSON.stringify({ type:'start', prompt:'Hello from WebSocket' }, null, 2),
+      ws:     JSON.stringify({ type:'chat', text:'Hello from WebSocket' }, null, 2),
     };
     ['run','stream','chat'].forEach(function(tab) {
       var ta = $('#body-' + tab); if (ta) ta.value = T[tab];
@@ -1847,7 +1847,8 @@ function client(port: number): string {
     var dot = $('#ws-dot');
     dot.className = 'ws-dot connecting';
     wsLog('Connecting to ' + WS_BASE + '/ws …', 'system');
-    var ws = new WebSocket(WS_BASE + '/ws');
+    var wsUrl = WS_BASE + '/ws' + (state.apiKey ? '?api_key=' + encodeURIComponent(state.apiKey) : '');
+    var ws = new WebSocket(wsUrl);
     state.ws = ws;
     ws.onopen = function() {
       dot.className = 'ws-dot connected';

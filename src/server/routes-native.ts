@@ -14,6 +14,9 @@ import type { CircuitBreaker } from "./circuit-breaker.js";
 import { logError } from "./logger.js";
 import { metrics } from "./metrics.js";
 import { makeEngine } from "./engine-factory.js";
+import { isValidMaxTurns, INVALID_MAX_TURNS } from "../engine.js";
+import { requestAbort, requestDeadline, respondNdjsonDeadline } from "./request-abort.js";
+import { sseWrite } from "./sse-stream.js";
 
 function loadPkgVersion(): string {
   try {
@@ -91,6 +94,14 @@ export async function handleRun(
     return;
   }
 
+  const bodyOpts = body.options as Record<string, unknown> | undefined;
+  // maxTurns, when given, must be a positive safe integer.
+  if (bodyOpts?.maxTurns !== undefined && !isValidMaxTurns(bodyOpts.maxTurns)) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: INVALID_MAX_TURNS }));
+    return;
+  }
+
   // Session reuse: check for session ID
   const sessionId = (req.headers["x-session-id"] as string) || (body.session_id as string) || null;
   if (sessionId) {
@@ -131,35 +142,42 @@ export async function handleRun(
   }
 
   const engine = makeEngine();
-  const abortController = new AbortController();
-  req.on("close", () => abortController.abort());
-  if (req.timeoutSignal) {
-    req.timeoutSignal.addEventListener("abort", () => abortController.abort());
-  }
+  const abortController = requestAbort(req, res);
 
   const options: EngineOptions = {
     cwd: (body.options as Record<string, unknown>)?.cwd as string || ctx.workingDir,
     permissionMode: ((body.options as Record<string, unknown>)?.permissionMode as string) as EngineOptions["permissionMode"] || "bypassPermissions",
     signal: abortController.signal,
+    timeoutMs: req.timeoutMs,
   };
 
-  const bodyOpts = body.options as Record<string, unknown> | undefined;
   if (bodyOpts?.systemPrompt) options.systemPrompt = bodyOpts.systemPrompt as string;
   if (bodyOpts?.resume) options.resume = bodyOpts.resume as string;
   if (bodyOpts?.model) options.model = bodyOpts.model as string;
-  if (bodyOpts?.maxTurns) options.maxTurns = bodyOpts.maxTurns as number;
+  if (bodyOpts?.maxTurns !== undefined) options.maxTurns = bodyOpts.maxTurns as number;
 
   const startedAt = Date.now();
   try {
     const result: AgentResult = await engine.run(body.prompt as string, options);
+    if (abortController.signal.aborted) {
+      const abortErr = new Error("Request aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
     circuitBreaker?.onSuccess();
     recordRunMetrics("run", 200, startedAt, result);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(result));
   } catch (err) {
     const e = err instanceof Error ? err : new Error(String(err));
+    // A server deadline that aborted this request gets its own response.
+    const deadline = requestDeadline(req.timeoutSignal);
+    if (deadline && abortController.signal.reason === deadline) {
+      respondNdjsonDeadline(req, res, "run", startedAt, deadline);
+      return;
+    }
     if (e.name === "AbortError" || abortController.signal.aborted) {
-      if (!res.headersSent) {
+      if (!res.headersSent && !res.destroyed) {
         res.writeHead(499, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Request aborted" }));
       }
@@ -218,6 +236,14 @@ export async function handleStream(
   if (!body || !body.prompt || typeof body.prompt !== "string") {
     res.writeHead(400, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "prompt is required" }));
+    return;
+  }
+
+  const bodyOpts = body.options as Record<string, unknown> | undefined;
+  // maxTurns, when given, must be a positive safe integer.
+  if (bodyOpts?.maxTurns !== undefined && !isValidMaxTurns(bodyOpts.maxTurns)) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: INVALID_MAX_TURNS }));
     return;
   }
 
@@ -283,26 +309,28 @@ export async function handleStream(
   }
 
   const engine = makeEngine();
-  const abortController = new AbortController();
-  req.on("close", () => abortController.abort());
-  if (req.timeoutSignal) {
-    req.timeoutSignal.addEventListener("abort", () => abortController.abort());
-  }
+  const abortController = requestAbort(req, res);
 
   const options: EngineOptions = {
     cwd: (body.options as Record<string, unknown>)?.cwd as string || ctx.workingDir,
     permissionMode: ((body.options as Record<string, unknown>)?.permissionMode as string) as EngineOptions["permissionMode"] || "bypassPermissions",
     signal: abortController.signal,
+    timeoutMs: req.timeoutMs,
   };
 
-  const bodyOpts = body.options as Record<string, unknown> | undefined;
   if (bodyOpts?.systemPrompt) options.systemPrompt = bodyOpts.systemPrompt as string;
   if (bodyOpts?.resume) options.resume = bodyOpts.resume as string;
   if (bodyOpts?.model) options.model = bodyOpts.model as string;
+  if (bodyOpts?.maxTurns !== undefined) options.maxTurns = bodyOpts.maxTurns as number;
+
+  // Close-aware writer for the one-shot stream.
+  const send = (obj: unknown): Promise<void> => sseWrite(res, JSON.stringify(obj) + "\n");
 
   const startedAt = Date.now();
   let toolCount = 0;
   let lastResult: { cost: number; usage?: { input_tokens?: number; output_tokens?: number } } | null = null;
+  // The final result event is held back until the run has completed without abort.
+  let pendingResult: Extract<AgentEvent, { type: "result" }> | null = null;
   try {
     for await (const event of engine.stream(body.prompt as string, options)) {
       if (abortController.signal.aborted) break;
@@ -312,8 +340,20 @@ export async function handleStream(
       }
       if (event.type === "result") {
         lastResult = { cost: event.cost, usage: event.usage };
+        pendingResult = event;
+        continue;
       }
-      await sendStreamEvent(event, sendLine);
+      await sendStreamEvent(event, send);
+    }
+    if (abortController.signal.aborted) {
+      const abortErr = new Error("Request aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    // Ends the response synchronously so no backpressure wait can pass the deadline after the result is sent.
+    if (!res.writableEnded && !res.destroyed) {
+      if (pendingResult) res.end(JSON.stringify(resultPayload(pendingResult)) + "\n");
+      else res.end();
     }
     circuitBreaker?.onSuccess();
     metrics.record({
@@ -326,6 +366,12 @@ export async function handleStream(
     });
   } catch (err) {
     const e = err instanceof Error ? err : new Error(String(err));
+    // A server deadline that aborted this request gets its own final line.
+    const deadline = requestDeadline(req.timeoutSignal);
+    if (deadline && abortController.signal.reason === deadline) {
+      respondNdjsonDeadline(req, res, "stream", startedAt, deadline, "native");
+      return;
+    }
     if (e.name !== "AbortError" && !abortController.signal.aborted) {
       const code = err instanceof AgentError ? err.code : undefined;
       circuitBreaker?.onFailure(code);
@@ -335,13 +381,18 @@ export async function handleStream(
         cost: 0, inputTokens: 0, outputTokens: 0, toolCalls: toolCount,
         error: e.message,
       });
-      await sendLine({ type: "error", message: e.message });
+      await send({ type: "error", message: e.message });
     }
   }
 
-  if (!res.writableEnded) {
+  if (!res.writableEnded && !res.destroyed) {
     res.end();
   }
+}
+
+/** The NDJSON payload sent for a final result event. */
+function resultPayload(event: Extract<AgentEvent, { type: "result" }>) {
+  return { type: "result", text: event.text, cost: event.cost, duration: event.duration, sessionId: event.sessionId, usage: event.usage };
 }
 
 async function sendStreamEvent(
@@ -362,7 +413,7 @@ async function sendStreamEvent(
       await sendLine({ type: "tool_result", toolUseId: event.toolUseId, tool: event.tool, output: event.output, isError: event.isError });
       break;
     case "result":
-      await sendLine({ type: "result", text: event.text, cost: event.cost, duration: event.duration, sessionId: event.sessionId, usage: event.usage });
+      await sendLine(resultPayload(event));
       break;
     case "error":
       await sendLine({ type: "error", message: event.error.message });

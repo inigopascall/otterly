@@ -232,7 +232,7 @@ export class Session {
     };
 
     if (this.options.model) queryOptions.model = this.options.model;
-    if (this.options.maxTurns) queryOptions.maxTurns = this.options.maxTurns;
+    if (this.options.maxTurns !== undefined) queryOptions.maxTurns = this.options.maxTurns;
     if (this.options.allowedTools) queryOptions.allowedTools = this.options.allowedTools;
     if (this.options.disallowedTools) queryOptions.disallowedTools = this.options.disallowedTools;
     if (this.options.mcpServers) queryOptions.mcpServers = this.options.mcpServers;

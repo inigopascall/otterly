@@ -4,7 +4,7 @@
 
 import type { WebSocketServer, WebSocket } from "ws";
 import crypto from "crypto";
-import type { ClaudeEngine } from "../engine.js";
+import { isValidMaxTurns, INVALID_MAX_TURNS, type ClaudeEngine } from "../engine.js";
 import { makeEngine } from "./engine-factory.js";
 import { Session } from "../session.js";
 import type { EngineOptions, AgentEvent } from "../types.js";
@@ -145,12 +145,19 @@ async function handleChat(
 
   // Create session if not exists
   if (!state.session) {
+    // Reject an invalid maxTurns before any engine or session work
+    const maxTurns = msg.options?.maxTurns;
+    if (maxTurns !== undefined && !isValidMaxTurns(maxTurns)) {
+      send({ kind: "error", code: "UNKNOWN", message: INVALID_MAX_TURNS });
+      return;
+    }
     const opts: EngineOptions = {
       cwd: (msg.options?.cwd as string) || ctx.workingDir,
       permissionMode: (msg.options?.permissionMode as EngineOptions["permissionMode"]) || "bypassPermissions",
     };
     if (msg.options?.systemPrompt) opts.systemPrompt = msg.options.systemPrompt as string;
     if (msg.options?.model) opts.model = msg.options.model as string;
+    if (maxTurns !== undefined) opts.maxTurns = maxTurns as number;
     state.session = state.engine.session(opts);
   }
 

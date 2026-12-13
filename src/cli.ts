@@ -6,6 +6,7 @@
 import { parseArgs } from "node:util";
 import { startApiServer } from "./server/index.js";
 import { killAllChildren } from "./engine.js";
+import { PKG_VERSION } from "./server/routes-native.js";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -29,13 +30,13 @@ const { values, positionals } = parseArgs({
 const command = positionals[0] || "serve";
 
 if (values.version) {
-  console.log("0.6.0");
+  console.log(PKG_VERSION);
   process.exit(0);
 }
 
 if (values.help || command === "help") {
   console.log(`
-  otterly — local inference server for Claude Code
+  otterly — local inference server for Claude Code or Antigravity
 
   Usage:
     otterly serve [options]     Start the API server
@@ -44,32 +45,49 @@ if (values.help || command === "help") {
   Options:
     -p, --port <number>         Port to listen on (default: 11435)
     -H, --host <address>        Interface to listen on (default: all interfaces)
-    -d, --dir <path>            Working directory (default: a clean scratch dir)
+    -d, --dir <path>            Working directory (default: a shared scratch dir)
     --max-concurrent <number>   Max concurrent requests (default: 5)
     --max-queue <number>        Max queued requests (default: 50)
     --queue-timeout <seconds>   Max time a request waits in queue before 408 (default: 120)
-    --request-timeout <seconds> Max time for a non-streamed request before 504 (default: 2700)
-    --stream-timeout <seconds>  Max time for a streamed request before 504 (default: 2700)
-    --idle-timeout <seconds>    Stop a Claude run after this long with no output (default: 300)
+    --request-timeout <seconds> Deadline for a non-streamed request (default: 2700)
+    --stream-timeout <seconds>  Deadline for a streamed request; no wire status is promised once streaming (default: 2700)
+    --idle-timeout <seconds>    Stop a CLI run of either engine after this long with no output (default: 300)
     --rate-limit <number>       Requests per minute per client (default: 60)
 
     -v, --version               Print version
     -h, --help                  Show this help
 
   Environment:
-    OTTERLY_API_KEY       Set to require Bearer auth on all requests
+    OTTERLY_ENGINE        claude|agy (default: claude)
+    OTTERLY_AGY_BIN       Override the agy binary
+    OTTERLY_API_KEY       Set to require Bearer auth on inference POSTs,
+                          GET /api/quota and /ws (browsers may pass api_key);
+                          discovery, status and metrics stay unguarded
 
     OTTERLY_REQUEST_TIMEOUT  Seconds; used when --request-timeout is not given
     OTTERLY_STREAM_TIMEOUT   Seconds; used when --stream-timeout is not given
     OTTERLY_IDLE_TIMEOUT     Seconds; used when --idle-timeout is not given
-    OTTERLY_NATIVE_TOOLS     1: streamed requests give Claude the client's tools natively
+    OTTERLY_NATIVE_TOOLS     1: eligible streamed requests of either engine get the client's tools natively
+    OTTERLY_TRUST_PROXY      1: use the first X-Forwarded-For address as the client;
+                             only set this behind a trusted proxy
+    OTTERLY_TRACE            Trace settings (see the README)
+    OTTERLY_TRACE_DIR        Trace output directory (see the README)
+    OTTERLY_TRACE_RETENTION_DAYS  Days to keep traces (default: 7)
 
   Endpoints:
     POST /v1/chat/completions   OpenAI-compatible (use any OpenAI client)
+    GET  /v1/models             OpenAI-compatible model list
+    POST /api/chat              Ollama-compatible chat
+    POST /api/generate          Ollama-compatible generate
+    GET  /api/tags              Ollama-compatible model list
+    GET  /api/version           Ollama-compatible version
+    GET  /api/ps                Ollama-compatible running models
+    POST /api/show              Ollama-compatible model info (metadata)
+    POST /api/pull              Ollama-compatible pull (metadata)
     POST /api/run               Native one-shot execution
     POST /api/stream            Native NDJSON streaming
     GET  /api/status            Health check + queue/circuit stats
-    GET  /api/quota             Claude subscription usage (5-hour and weekly)
+    GET  /api/quota             Claude usage windows or agy quota groups
     GET  /playground            Interactive API playground
     WS   /ws                    Multi-turn WebSocket sessions
 `);
@@ -102,6 +120,7 @@ if (command === "serve") {
     idleTimeoutMs: timeoutMs(values["idle-timeout"], "OTTERLY_IDLE_TIMEOUT"),
     engine: process.env.OTTERLY_ENGINE,
     nativeTools: process.env.OTTERLY_NATIVE_TOOLS === "1",
+    trustProxy: process.env.OTTERLY_TRUST_PROXY === "1",
   }).then((handle) => {
     // Graceful shutdown on SIGTERM/SIGINT
     let shutdownInitiated = false;

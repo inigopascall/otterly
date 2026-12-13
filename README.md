@@ -1,5 +1,5 @@
 ---
-verified: 2026-12-12
+verified: 2026-12-13
 verified_by: workdonkey
 ---
 
@@ -57,16 +57,16 @@ The notes below describe the default Claude engine. The optional Antigravity eng
 
 **Queues, deadlines and cleanup**
 
-- A request is queued (`--queue-timeout`) only if no slot is free. After admission, the HTTP execution deadline (`--request-timeout` for non-streamed requests, `--stream-timeout` for streamed ones) signals cancellation. Reused OpenAI sessions do not receive that cancellation signal. Separately, a child process with no stdout (or streamed stdin) activity for the idle limit (`--idle-timeout`) is stopped.
+- A request is queued (`--queue-timeout`) only if no slot is free. After admission, the execution deadline (`--request-timeout` for non-streamed requests, `--stream-timeout` for streamed ones) signals cancellation only for one-shot OpenAI, native and Ollama requests; reused session paths do not receive it. Queue wait, execution and child idle time are separate limits. Separately, an active CLI run whose child has no stdout (or streamed stdin) activity for the idle limit (`--idle-timeout`) is stopped; a session waiting for its next input, or a Claude permission wait, is exempt.
 - Ctrl+C on the CLI server signals the child processes it tracks.
 
 **Tracing**
 
-- Tracing is off unless configured, with `OTTERLY_TRACE=1` or `OTTERLY_TRACE_DIR`. The trace root is `~/.otterly/traces` unless `OTTERLY_TRACE_DIR` is set. Trace directories older than 7 days are pruned by directory age; `OTTERLY_TRACE_RETENTION_DAYS` overrides that. Traces contain request input, output and timings, which can be sensitive, so use a dedicated directory for them. The artifacts written depend on the path a request took. If the verbose logger is enabled, it may expose excerpts of prompts or output.
+- Tracing is off unless configured, with `OTTERLY_TRACE=1` or `OTTERLY_TRACE_DIR`. The trace root is `~/.otterly/traces` unless `OTTERLY_TRACE_DIR` is set. Trace directories older than 7 days are pruned by the modification time of child directories whose names match the generated timestamp-plus-ID shape; the name shape does not guarantee Otterly created them. `OTTERLY_TRACE_RETENTION_DAYS` overrides the age. Traces contain request input, output and timings, which can be sensitive, so use a dedicated directory for them. The artifacts written depend on the path a request took. If the verbose logger is enabled, it may expose excerpts of prompts or output.
 
 **Quota**
 
-- `GET /api/quota` is built from CLI outputs and is protected by the configured key when `OTTERLY_API_KEY` is set. For Claude, the account comes from the CLI's auth status, and the 5-hour and weekly usage windows are optional, included when available. For agy, it reports the CLI's quota groups. Only an active, applicable hold affects an HTTP request: such a request may wait on a shared quota refresh, and Otterly answers HTTP 429 with a `Retry-After` time only if the hold still applies afterwards. Fable models have their own scopes. WebSocket sessions are not gated by holds.
+- `GET /api/quota` is built from CLI outputs and is protected by the configured key when `OTTERLY_API_KEY` is set. For Claude, the account comes from the CLI's auth status, and the 5-hour and weekly usage windows are optional, included when available. For agy, it reports the CLI's quota groups. When a hold is active, inference requests wait for any shared quota refresh before the model check. Otterly answers HTTP 429 with a `Retry-After` time only when the hold still applies to the request after that check. A Fable-only hold rejects only requests that name a Fable model, before they are queued. WebSocket sessions are outside holds.
 
 **Models and reasoning effort**
 
@@ -98,7 +98,7 @@ Then point a client that supports the needed subset of the OpenAI API, and allow
 ## Setup
 
 The selected CLI handles sign-in to the provider. `OTTERLY_API_KEY` is separate:
-When `OTTERLY_API_KEY` is set, send `Authorization: Bearer <key>` on inference POSTs and `GET /api/quota`.
+When `OTTERLY_API_KEY` is set, send `Authorization: Bearer <key>` on inference POSTs and `GET /api/quota`. The `/ws` upgrade takes either `Authorization: Bearer <key>` or an encoded `api_key` query parameter; the browser playground uses the key you type into it. The query form puts the credential in the URL, so do not log those URLs; prefer the header where the client supports it. Discovery, status and metrics routes are public.
 The numbered steps below set up the default engine, Claude Code.
 
 ### Alternative: use the Antigravity engine
@@ -113,7 +113,8 @@ OTTERLY_ENGINE=agy otterly serve --host 127.0.0.1    # start the server on Antig
 The engine is chosen once for the whole server process, not per request. If
 `OTTERLY_ENGINE` is unset or set to `claude`, Claude is used.
 To embed it, pass `startApiServer({ engine: "agy" })`. Use one server engine per
-process when embedding Otterly, too.
+process when embedding Otterly, too: `startApiServer` rejects concurrent
+mixed-engine servers and more than one agy server in the same process.
 
 If `OTTERLY_AGY_BIN` is set to a non-blank value, Otterly uses it as the `agy`
 binary, either a path or a name on your PATH; a bad override does not fall back.
@@ -131,7 +132,7 @@ What differs from Claude, and how it affects your choices:
 - **No thinking text.** Otterly does not expose Antigravity reasoning text, so a
   long `xhigh` turn can be quiet for a while.
 - **Working directory.** Inference runs in a temporary inference workspace, not an OS
-  sandbox, so `-d` is ignored for inference.
+  sandbox, so `-d` is ignored for inference; `agy` uses it for usage only.
 - **System prompt.** Each run uses its own agent; your system text supplements
   Google's. Because `agy` can silently truncate a long stdin message, Otterly
   puts earlier OpenAI chat messages in `agent.md` after your system text and any
@@ -159,9 +160,10 @@ What differs from Claude, and how it affects your choices:
   while keeping the schema constraints (not necessarily the original schema
   bytes). A request that is not eligible is served as an ordinary request,
   which is not always the text tool bridge.
-- **Conversation cleanup.** `agy` saves every conversation. When it reports
-  the ID of one that a run or Session newly created, Otterly deletes that
-  conversation afterwards. Resumed conversations are kept.
+- **Conversation cleanup.** When `agy` reports the ID of a conversation that a
+  run or Session created, Otterly requests deletion of that conversation
+  afterwards. Resumed conversations are skipped. Otterly does not confirm that
+  a deletion happened.
 - **Quota.** `GET /api/quota` reads `agy usage --json`. It reports the CLI's
   quota groups and includes the usual window aliases only where available.
   A run reporting exhaustion or an exhausted active bucket in the primary group
@@ -199,12 +201,12 @@ The server runs Claude inside a working directory, set with `-d`:
 
 ```bash
 otterly serve --host 127.0.0.1 -d /path/to/project   # Claude works in this dir
-otterly serve --host 127.0.0.1                       # uses a shared scratch dir
+otterly serve --host 127.0.0.1                       # uses the default scratch dir
 ```
 
 With no `-d`, otterly uses a scratch directory named `otterly-scratch` under your
-system temp folder, creating it if it is absent. Every request shares it, and
-Otterly never empties it.
+system temp folder, creating it if it is absent. It is the default Claude working
+directory; WebSocket session options can override it. Otterly never empties it.
 
 ### 3. Start the server
 
@@ -239,7 +241,8 @@ pnpm run test:cli
 ```
 
 It checks representative flags Otterly passes, then makes live calls on your
-account. `TESTED_CLAUDE_CLI_VERSION` in `src/engine.ts` names the version the
+account. It includes a native client-tool round trip through the HTTP API.
+`TESTED_CLAUDE_CLI_VERSION` in `src/engine.ts` names the version the
 suite last passed on, and startup warns when the installed version differs. If
 the suite passes, update that constant. If it fails, go back to the previous
 Claude Code version and open an issue with the failing output, with any secrets
@@ -567,9 +570,9 @@ Both NDJSON streaming and non-streaming responses are supported. Tools that read
 
 Send OpenAI-format `tools` and, if Otterly accepts the model’s tool request, it returns `tool_calls` with `finish_reason: "tool_calls"`. **Your** client owns execution: it runs the function and sends the result back as a `role: "tool"` message, as with the OpenAI API.
 
-Requests asking for tools are served either by the native client-tool path or by the text bridge. The text bridge writes the tools into the request as text and converts the model's textual tool-call output into `tool_calls`; on it, provisional calls may stream as they are written. The non-streamed example below uses the text bridge.
+OpenAI requests that offer tools and whose `tool_choice` is not `none` are served either by the native client-tool path or by the text bridge. The text bridge writes the tools into the request as text and converts the model's textual tool-call output into `tool_calls`; on it, the server streams provisional calls as it recognises them. The non-streamed example below uses the text bridge.
 
-The native path buffers calls until complete. It requires a streamed one-shot chat request, a nonempty set of uniquely named compatible functions, and `tool_choice` unset or `auto`; native tools must be enabled (`OTTERLY_NATIVE_TOOLS=1` for the CLI server). It is never used for Sessions or WebSockets. The agy engine has additional eligibility rules, described in its [section](#alternative-use-the-antigravity-engine).
+The native path buffers tool calls (not the whole reply) until complete. It validates that resolved tool names were offered in the request and that arguments are JSON objects; it does not validate them against the full schema. It requires a streamed one-shot chat request, a nonempty set of uniquely named compatible functions, and `tool_choice` unset or `auto`; native tools must be enabled (`OTTERLY_NATIVE_TOOLS=1` for the CLI server). It is never used for Sessions or WebSockets. The agy engine has additional eligibility rules, described in its [section](#alternative-use-the-antigravity-engine).
 
 The example below reuses the `ai` client from the OpenAI SDK example above. Print the returned tool calls, or the assistant text when the model answers without a call.
 
@@ -609,7 +612,7 @@ const handle = await startApiServer({
 
 // handle.server   → Node http.Server
 // handle.wss      → WebSocketServer
-// handle.port     → the configured port; with port: 0 the OS picks one, so use handle.server.address()
+// handle.port     → the actual bound port, including when port: 0 lets the OS pick one
 // handle.shutdown → bounded graceful shutdown
 
 // later, on app exit
@@ -645,9 +648,10 @@ For an oversized later Antigravity session turn, `/v1/chat/completions` and `/ap
 Other behavior:
 
 - **Concurrency control.** A request queue protects admitted HTTP requests (not WebSocket sessions).
-- **Rate limiting.** A token bucket (`--rate-limit`) applies to inference POSTs, though not exclusively: unmatched POST paths go through the same pipeline. It is keyed on the first `X-Forwarded-For` address when present, otherwise the peer address.
+- **Rate limiting.** A token bucket (`--rate-limit`) applies to inference POSTs, though not exclusively: unmatched POST paths go through the same pipeline. It is keyed on the peer address by default. `X-Forwarded-For` is used only when you opt in with `OTTERLY_TRUST_PROXY=1` (or `trustProxy: true` on `startApiServer()`), and then only behind a proxy that controls the first header address.
 - **Circuit breaker.** Stops starting runs after repeated engine failures.
-- **Auth.** When `OTTERLY_API_KEY` is set, protected routes require the key; send it as `Authorization: Bearer <key>`. Discovery, status, metrics and WebSocket routes do not require it; there is no blanket authentication.
+- **Auth.** When `OTTERLY_API_KEY` is set, protected routes require the key; send it as `Authorization: Bearer <key>`. The `/ws` upgrade requires it as a Bearer header or an encoded `api_key` query parameter (the browser playground uses the key you type). Discovery, status and metrics routes do not require it; there is no blanket authentication.
+- **Turn limit.** When supplied to `/api/run` or `/api/stream`, `options.maxTurns` must be a positive safe integer; an invalid value gets HTTP 400 before the engine runs. WebSocket chat creation forwards the validated `maxTurns`, and reused sessions keep their options. The `agy` adapter has no `maxTurns` flag of its own, so this is not vendor-enforced there.
 - **Graceful shutdown.** A bounded shutdown on exit.
 - **CORS.** CORS headers are sent; CORS is not authentication.
 
@@ -670,9 +674,9 @@ otterly serve --host 127.0.0.1 --port 11435 --dir ./project --max-concurrent 3
 | `--rate-limit` | `60` | Requests per minute per client |
 | `--request-timeout` | `2700` | Seconds of execution allowed to a non-streamed request (a deadline hit is not always a 504) |
 | `--stream-timeout` | `2700` | Seconds of execution allowed to a streamed request |
-| `--idle-timeout` | `300` | Seconds a child process may go without stdout (or streamed stdin) activity before it is stopped |
+| `--idle-timeout` | `300` | Seconds an active CLI run's child may go without stdout (or streamed stdin) activity before it is stopped; a session waiting for its next input, or a Claude permission wait, is exempt |
 
-`OTTERLY_REQUEST_TIMEOUT`, `OTTERLY_STREAM_TIMEOUT`, and `OTTERLY_IDLE_TIMEOUT` set the timeout defaults; the corresponding flags take precedence. For an admitted HTTP request, the deadline signals cancellation; reused OpenAI sessions do not receive that cancellation signal. The queue timeout applies while no slot is free, before execution.
+`OTTERLY_REQUEST_TIMEOUT`, `OTTERLY_STREAM_TIMEOUT`, and `OTTERLY_IDLE_TIMEOUT` set the timeout defaults; the corresponding flags take precedence. These variables, and `OTTERLY_TRUST_PROXY`, are read by the CLI; when embedding, pass the corresponding options explicitly. For an admitted one-shot OpenAI, native or Ollama request, the deadline signals cancellation; reused session paths do not receive it. A deadline hit on a one-shot buffered native or Ollama request returns HTTP 504; a one-shot streamed NDJSON response ends with an error and no success final. The queue timeout applies while no slot is free, before execution.
 
 Programmatic options on `startApiServer()` are defined in `src/server/index.ts` and mirror the flags. Timeouts there are in **milliseconds** (`requestTimeoutMs`, `streamTimeoutMs`, `queueTimeoutMs`, `idleTimeoutMs`). Other options include `engine` (`"claude"` by default, or `"agy"`), `nativeTools`, and `verifyCli` (default `true`; `false` skips verification of the selected CLI, but for agy, binary and model discovery are still attempted).
 
@@ -690,7 +694,7 @@ pnpm run build
 Then stop the server (Ctrl+C) and start it again on loopback:
 
 ```bash
-otterly serve --host 127.0.0.1 -p 11435
+node dist/cli.js serve --host 127.0.0.1 -p 11435
 ```
 
 For managed Z-Book deployments, see [Deploying to the Z-Book](AGENTS.md#6-deploying-to-the-z-book).
@@ -740,7 +744,7 @@ const handle = await startApiServer({ host: "127.0.0.1", port: 11435 });
 Otterly is a **transport layer**. Inference uses your own authenticated CLI
 and remains subject to that account's terms and usage limits. Otterly does not write
 prompt traces by default; enabling tracing records them. Antigravity itself
-saves conversations; Otterly deletes the ones it created (see [Setup](#alternative-use-the-antigravity-engine)).
+saves conversations (see [Setup](#alternative-use-the-antigravity-engine)).
 
 ---
 

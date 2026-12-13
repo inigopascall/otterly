@@ -1,15 +1,39 @@
 // Shared auth check and token-bucket rate limiter.
 
+import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "http";
 import type { ServerContext } from "./routes-native.js";
 
 // ── Auth ──
 
-export function checkAuth(req: IncomingMessage, ctx: ServerContext): boolean {
+/** Constant-time comparison of a candidate against the configured key. */
+function matchesKey(candidate: string, key: string): boolean {
+  const a = Buffer.from(candidate, "utf8");
+  const b = Buffer.from(key, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * Checks the request against the configured API key. Accepts a valid
+ * Authorization Bearer token or a valid query token (WebSocket callers).
+ */
+export function checkAuth(
+  req: IncomingMessage,
+  ctx: ServerContext,
+  queryToken?: string | null,
+): boolean {
   if (!ctx.apiKey) return true;
-  const authHeader = req.headers["authorization"] || "";
-  const token = authHeader.replace(/^Bearer\s+/i, "");
-  return token === ctx.apiKey;
+  const header = req.headers["authorization"];
+  const authHeader = Array.isArray(header) ? header[0] : header;
+  if (typeof authHeader === "string") {
+    const match = /^Bearer\s+(.*)$/i.exec(authHeader);
+    if (match && matchesKey(match[1], ctx.apiKey)) return true;
+  }
+  if (typeof queryToken === "string" && queryToken.length > 0) {
+    return matchesKey(queryToken, ctx.apiKey);
+  }
+  return false;
 }
 
 // ── Rate Limiting ──
@@ -21,15 +45,19 @@ interface TokenBucket {
 
 export interface RateLimiterOptions {
   requestsPerMinute?: number;
+  /** Trust the X-Forwarded-For header when identifying clients. Default false. */
+  trustProxy?: boolean;
 }
 
 export class RateLimiter {
   private requestsPerMinute: number;
+  private trustProxy: boolean;
   private buckets = new Map<string, TokenBucket>();
   private cleanupInterval: ReturnType<typeof setInterval>;
 
   constructor(opts: RateLimiterOptions = {}) {
     this.requestsPerMinute = opts.requestsPerMinute ?? 60;
+    this.trustProxy = opts.trustProxy === true;
     // Sweep stale buckets every 5 minutes
     this.cleanupInterval = setInterval(() => this.cleanup(), 5 * 60 * 1000);
     this.cleanupInterval.unref();
@@ -61,9 +89,13 @@ export class RateLimiter {
 
   /** Get the client key from a request (IP-based). */
   keyFor(req: IncomingMessage): string {
-    return (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim()
-      || req.socket.remoteAddress
-      || "unknown";
+    if (this.trustProxy) {
+      const header = req.headers["x-forwarded-for"];
+      const raw = Array.isArray(header) ? header[0] : header;
+      const forwarded = typeof raw === "string" ? raw.split(",")[0]?.trim() : "";
+      if (forwarded) return forwarded;
+    }
+    return req.socket.remoteAddress || "unknown";
   }
 
   destroy(): void {

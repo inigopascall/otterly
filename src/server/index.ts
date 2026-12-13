@@ -135,6 +135,8 @@ export interface ApiServerOptions {
   nativeTools?: boolean;
   /** Inference engine: "claude" (default) or "agy". */
   engine?: string;
+  /** Key the rate limiter on the proxy-forwarded client address. Default false. */
+  trustProxy?: boolean;
 }
 
 export interface ApiServerHandle {
@@ -168,6 +170,19 @@ function resolveWorkingDir(requested?: string): string {
     );
   }
   return dir;
+}
+
+/** Number of Claude-engine servers currently listening in this process. */
+let claudeListeners = 0;
+
+/** The api_key query parameter of a WebSocket upgrade request, or null when
+ *  absent or the URL cannot be parsed. */
+function wsQueryKey(req: IncomingMessage): string | null {
+  try {
+    return new URL(req.url || "/", "http://localhost").searchParams.get("api_key");
+  } catch {
+    return null;
+  }
 }
 
 export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiServerHandle> {
@@ -226,6 +241,13 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
     }
     clientToolsLine = "native (isolation verified)";
   }
+  // The awaits above can overlap another server's start, so recheck the mixed-engine guard.
+  if (engine === "agy" && claudeListeners > 0) {
+    throw new Error(`A Claude server is already listening in this process; it cannot start an agy server (OTTERLY_ENGINE).`);
+  }
+  if (engine === "claude" && getAgyQueryFn()) {
+    throw new Error(`An agy engine is already active in this process; it cannot start a Claude server (OTTERLY_ENGINE).`);
+  }
   // Make the agy engine the active one for this process; undone on close or a listen error.
   const deactivateAgy = agy ? activateAgyEngine(agy) : undefined;
   startTraceRetention();
@@ -236,7 +258,7 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
     maxQueueSize: opts.maxQueueSize,
     queueTimeoutMs: opts.queueTimeoutMs,
   });
-  const rateLimiter = new RateLimiter({ requestsPerMinute: opts.requestsPerMinute });
+  const rateLimiter = new RateLimiter({ requestsPerMinute: opts.requestsPerMinute, trustProxy: opts.trustProxy });
   const circuitBreaker = new CircuitBreaker();
 
   // Track in-flight requests for graceful shutdown
@@ -412,10 +434,7 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
     if (usageLimit?.modelFamily === "fable") {
       const native = path === "/api/run" || path === "/api/stream";
       const model = native ? (parsed.body.options as Record<string, unknown> | undefined)?.model : parsed.body.model;
-      // A reused session can have a different model from the request body.
-      const sessionId = req.headers["x-session-id"] || parsed.body.session_id;
-      if (!(typeof sessionId === "string" && apiSessions.get(sessionId)?.session)
-        && isFableModel(model)) {
+      if (isFableModel(model)) {
         sendUsageLimitError(res, format, usageLimit);
         logResponse(requestId, req.method!, path, 429, Date.now() - startTime);
         return;
@@ -463,8 +482,10 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
           }
           const outcome = settleResponse(res, timedOut, isOpenai, isOpenai && isStream);
           // A client that hung up never received a status; 499 says so.
+          // A timed-out non-OpenAI inference run is logged as 504 even after streaming began with 200.
           const endStatus = outcome === "client_disconnected" ? 499
             : outcome === "dropped_for_retry" ? 502
+            : outcome === "timeout" && timedOut && !isOpenai && INFERENCE_PATHS.has(path) ? 504
             : res.statusCode || 200;
           logResponse(requestId, req.method!, path, endStatus, Date.now() - startTime, outcome);
           // Count a failed attempt of this request, or clear its record after a success.
@@ -501,8 +522,23 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
   server.headersTimeout = 30 * 1000;          // 30s to receive headers
 
   // WebSocket on /ws path
-  const wss = new WebSocketServer({ server, path: "/ws" });
+  // verifyClient runs before the handshake; returning false answers 401.
+  const wss = new WebSocketServer({
+    server,
+    path: "/ws",
+    verifyClient: ({ req }: { req: IncomingMessage }) =>
+      checkAuth(req, ctx, ctx.apiKey ? wsQueryKey(req) : null),
+  });
   attachWsHandler(wss, { workingDir });
+
+  // Whether this server holds a Claude listener reservation (see claudeListeners).
+  let claudeReserved = false;
+  /** Give back this server's Claude listener reservation, at most once. */
+  function releaseClaude(): void {
+    if (!claudeReserved) return;
+    claudeReserved = false;
+    claudeListeners--;
+  }
 
   async function shutdown(timeoutMs = 10_000): Promise<void> {
     if (shuttingDown) return;
@@ -526,26 +562,36 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
     deactivateAgy?.();
     rateLimiter.destroy();
     apiSessions.destroy();
+    releaseClaude();
     console.log("Shutdown complete.");
   }
 
   return new Promise((resolve, reject) => {
     let listening = false;
     server.on("error", (err: NodeJS.ErrnoException) => {
-      if (!listening) deactivateAgy?.();
+      if (!listening) {
+        releaseClaude();
+        deactivateAgy?.();
+      }
       if (err.code === "EADDRINUSE") {
         console.error(`Port ${port} is in use. Try a different port with -p <port>.`);
       }
       reject(err);
     });
+    // Any close of the server, including a bare server.close(), releases the reservation.
+    server.once("close", releaseClaude);
 
-    server.listen({ port, host: opts.host }, () => {
+    // Reserve the Claude listener slot before listen so a second start sees it at once.
+    if (engine === "claude") {
+      claudeListeners++;
+      claudeReserved = true;
+    }
+
+    const onListening = () => {
       listening = true;
-      // For agy, report the real bound port (matters when port 0 was requested).
-      if (engine === "agy") {
-        const addr = server.address();
-        if (addr && typeof addr === "object") servedPort = addr.port;
-      }
+      // Report the real bound port (matters when port 0 was requested).
+      const addr = server.address();
+      if (addr && typeof addr === "object") servedPort = addr.port;
       const port = servedPort;
       console.log(`\n  otterly serve — local inference server`);
       console.log(`  ──────────────────────────────────────`);
@@ -558,7 +604,7 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
       console.log(`  Health        : http://localhost:${port}/api/status`);
       console.log(`  Playground    : http://localhost:${port}/playground`);
       console.log(`  Dashboard     : http://localhost:${port}/dashboard`);
-      console.log(`  Working dir   : ${workingDir}`);
+      console.log(`  Working dir   : ${workingDir}${agy ? " (usage command only; inference runs in a fresh temporary directory)" : ""}`);
       console.log(`  Interface     : ${opts.host ?? "all interfaces"}`);
       console.log(`  Timeouts      : ${Math.round(requestTimeoutMs / 1000)} s request · ${Math.round(streamTimeoutMs / 1000)} s stream · ${Math.round(idleTimeoutMs / 1000)} s idle`);
       if (agy) {
@@ -586,10 +632,19 @@ export async function startApiServer(opts: ApiServerOptions = {}): Promise<ApiSe
           apiSessions.destroy();
           wss.close();
           server.close();
+          releaseClaude();
         },
         shutdown,
       });
-    });
+    };
+
+    try {
+      server.listen({ port, host: opts.host }, onListening);
+    } catch (err) {
+      releaseClaude();
+      deactivateAgy?.();
+      reject(err);
+    }
   });
 }
 

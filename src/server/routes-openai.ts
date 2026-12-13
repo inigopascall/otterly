@@ -61,23 +61,10 @@ import {
   coerceNativeArguments,
   type NativeToolDir,
 } from "./native-tools.js";
-
-/** Abort reason used when the client hangs up before the response is complete. */
-const CLIENT_DISCONNECTED = "client_disconnected";
+import { requestAbort, timeoutOf, recordRequestTimeout } from "./request-abort.js";
 
 /** OpenAI reasoning_effort values the Claude CLI has no level for, mapped to its lowest level. */
 const EFFORT_ALIASES = new Map<string, string>([["none", "low"], ["minimal", "low"]]);
-
-/**
- * The TIMEOUT error behind a failure, if the failure was a timeout: either the
- * engine threw one, or the request's signal was aborted with one as its reason.
- */
-function timeoutOf(err: unknown, signal: AbortSignal): AgentError | null {
-  if (err instanceof AgentError && err.code === "TIMEOUT") return err;
-  const reason = signal.aborted ? signal.reason : undefined;
-  if (reason instanceof AgentError && reason.code === "TIMEOUT") return reason;
-  return null;
-}
 
 /**
  * Answer a timed-out request: a 504 JSON error when nothing has been sent yet,
@@ -93,18 +80,7 @@ async function respondTimeout(
 ): Promise<void> {
   const status = 504;
   markFailure(res, "timed out");
-  log("error", {
-    requestId: req.requestId || "",
-    message: "request_timeout",
-    status,
-    durationMs: Date.now() - startedAt,
-  });
-  metrics.record({
-    ts: Date.now(), endpoint: "chat", status,
-    durationMs: Date.now() - startedAt,
-    cost: 0, inputTokens: 0, outputTokens: 0, toolCalls: 0,
-    error: "timeout",
-  });
+  recordRequestTimeout(req, "chat", startedAt);
   if (!res.headersSent) {
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(JSON.stringify(openaiErrorBody(status, timeout.message)));
@@ -436,19 +412,9 @@ export async function handleChatCompletions(
     : { ...openaiToClaudeInput(body), history: "" };
   const model = body.model || getDefaultModel();
 
-  const abortController = new AbortController();
   // A client that hangs up and a server deadline both cancel the run, and the
-  // abort reason tells them apart downstream. The response's "close" event,
-  // before the response has ended, is the reliable sign that the client left.
-  res.on("close", () => {
-    if (!res.writableEnded) abortController.abort(CLIENT_DISCONNECTED);
-  });
-  if (req.timeoutSignal) {
-    const deadline = req.timeoutSignal;
-    const onDeadline = () => abortController.abort(deadline.reason);
-    if (deadline.aborted) onDeadline();
-    else deadline.addEventListener("abort", onDeadline, { once: true });
-  }
+  // abort reason tells them apart downstream.
+  const abortController = requestAbort(req, res);
 
   const options: EngineOptions = {
     cwd: ctx.workingDir,
@@ -1023,6 +989,10 @@ async function handleNativeToolStream(
     let cost = 0;
     let cutOff: TurnStopEvent | null = null;
     let refused: TurnStopEvent | null = null;
+    // Call ids seen in the current turn attempt, and the calls the last
+    // turn_stop reported as started and not finished.
+    const seenIds = new Set<string>();
+    let unfinishedCalls: string[] = [];
     try {
       for await (const event of engine.stream(prompt, options)) {
         if (abortController.signal.aborted) break;
@@ -1038,9 +1008,14 @@ async function handleNativeToolStream(
             await out.text(event.text);
           }
         } else if (event.type === "client_tool_call") {
+          if (seenIds.has(event.id)) {
+            throw new AgentError("NATIVE_TURN_UNEXPECTED", "a tool call id repeated within one turn");
+          }
+          seenIds.add(event.id);
           calls.push(event);
         } else if (event.type === "turn_stop") {
           stopReason = event.stopReason;
+          unfinishedCalls = event.unfinishedCalls ?? [];
           // The reply reached its output limit. Leaving the loop stops the CLI
           // and waits for it to exit, so its own recovery (asking the model to
           // continue) never starts, and nothing after this line is read.
@@ -1065,6 +1040,8 @@ async function handleNativeToolStream(
             return;
           }
           calls.length = 0;
+          seenIds.clear();
+          unfinishedCalls = [];
           stopReason = null;
           const retry = event.attempt !== null ? ` (retry ${event.attempt})` : "";
           await out.thinking(`\n\n⚠️ Otterly: the connection to Anthropic dropped and Claude Code retried it${retry}.\n\n`);
@@ -1084,9 +1061,16 @@ async function handleNativeToolStream(
       }
       if (err instanceof AgentError && err.code === "NATIVE_TURN_UNEXPECTED") {
         log("warn", { requestId, message: "native_turn_unexpected", error: err.message });
+        // A call that reached the placeholder server takes precedence: fall
+        // through to the reached-server answer below.
+        if (countToolCallsReceived(files.logPath) <= 0) {
+          await failStream(req, out, err, abortController.signal, fingerprint, startedAt, circuitBreaker);
+          return;
+        }
+      } else {
+        await failStream(req, out, err, abortController.signal, fingerprint, startedAt, circuitBreaker);
+        return;
       }
-      await failStream(req, out, err, abortController.signal, fingerprint, startedAt, circuitBreaker);
-      return;
     }
 
     // The CLI refuses every call itself, so none may reach the placeholder
@@ -1183,6 +1167,12 @@ async function handleNativeToolStream(
       return;
     }
 
+    // The turn started a tool call it did not finish: nothing is sent.
+    if (stopReason === "tool_use" && unfinishedCalls.length > 0) {
+      await dropForRetry(req, out, fingerprint, "stopped before its tool request was complete", startedAt, { stopReason, unfinishedCalls });
+      return;
+    }
+
     if (calls.length > 0) {
       // Each call: its arguments as streamed, its name as the client knows it,
       // and its top-level arguments coerced to the types its schema declares.
@@ -1217,10 +1207,13 @@ async function handleNativeToolStream(
         await dropForRetry(req, out, fingerprint, "requested a tool with arguments that are not a JSON object", startedAt);
         return;
       }
-      for (const r of resolved) {
-        if (!r.name.known) {
-          log("warn", { requestId, message: "native_tool_unknown_name", name: r.call.name, forwardedAs: r.name.name });
+      const unknown = resolved.filter((r) => !r.name.known);
+      if (unknown.length > 0) {
+        for (const r of unknown) {
+          log("warn", { requestId, message: "native_tool_unknown_name", name: r.call.name });
         }
+        await dropForRetry(req, out, fingerprint, "requested a tool that was not offered", startedAt);
+        return;
       }
       for (let i = 0; i < resolved.length; i++) {
         const r = resolved[i];

@@ -288,20 +288,115 @@ describe("R14 the stream", () => {
 });
 
 describe("R15 name resolution and argument coercion on the route", () => {
-  it("sends a plain-name call under its resolved name with paths coerced to an array, and mcp__c__y as y", async () => {
+  it("sends a plain-name call under its resolved name with paths coerced to an array", async () => {
     state.script = seq([
       call(0, "read_files", '{"paths": "[\\"/a\\", \\"/b\\"]"}'),
+      stop("tool_use"),
+      result(),
+    ]);
+    const r = await postStream(nativeBase, body("R15 plain name"));
+    expect(r.done).toBe(true);
+    const calls = toolCallsOf(r.chunks);
+    expect([...calls.keys()]).toEqual([0]);
+    expect(calls.get(0)!.first.function.name).toBe("read_files");
+    expect(JSON.parse(calls.get(0)!.args)).toEqual({ paths: ["/a", "/b"] });
+    expect(r.chunks.at(-1).choices[0].finish_reason).toBe("tool_calls");
+  });
+
+  it("drops the stream, with no tool chunks, when an unoffered mcp__c__y is mixed with an offered valid call", async () => {
+    state.script = seq([
+      call(0, "read_files", '{"paths": ["/a"]}'),
       call(1, "mcp__c__y", '{"q": 1}'),
       stop("tool_use"),
       result(),
     ]);
-    const r = await postStream(nativeBase, body("R15"));
+    const r = await postStream(nativeBase, body("R15 mixed unoffered"));
+    expectDropped(r);
+    expect(r.chunks.some(isTool)).toBe(false);
+  });
+});
+
+describe("R23 turns whose calls cannot be trusted", () => {
+  it("drops the stream, with no tool chunks, for a lone unoffered call", async () => {
+    state.script = seq([call(0, "mcp__c__y", '{"q": 1}'), stop("tool_use"), result()]);
+    const r = await postStream(nativeBase, body("R23 lone unoffered"));
+    expectDropped(r);
+    expect(r.chunks.some(isTool)).toBe(false);
+  });
+
+  it("drops the stream for stopReason tool_use with unfinishedCalls and one finished call", async () => {
+    state.script = seq([
+      call(0, "mcp__c__get_weather", '{"city":"Rome"}'),
+      { type: "turn_stop", stopReason: "tool_use", unfinishedCalls: ["mcp__c__read_files"] },
+      result(),
+    ]);
+    const r = await postStream(nativeBase, body("R23 unfinished with one finished"));
+    expectDropped(r);
+    expect(r.chunks.some(isTool)).toBe(false);
+  });
+
+  it("drops the stream for stopReason tool_use with unfinishedCalls and no finished call", async () => {
+    state.script = seq([
+      { type: "turn_stop", stopReason: "tool_use", unfinishedCalls: ["mcp__c__read_files"] },
+      result(),
+    ]);
+    const r = await postStream(nativeBase, body("R23 unfinished with none finished"));
+    expectDropped(r);
+    expect(r.chunks.some(isTool)).toBe(false);
+  });
+
+  it("drops the stream for duplicate normalized tool call IDs", async () => {
+    state.script = seq([
+      { ...call(0, "mcp__c__get_weather", '{"city":"Rome"}'), id: "toolu_dup" },
+      { ...call(1, "mcp__c__read_files", '{"paths": ["/a"]}'), id: "toolu_dup" },
+      stop("tool_use"),
+      result(),
+    ]);
+    const r = await postStream(nativeBase, body("R23 duplicate ids"));
+    expectDropped(r);
+    expect(r.chunks.some(isTool)).toBe(false);
+  });
+});
+
+describe("R23b native text around tool calls", () => {
+  it("sends both reply texts and both tool calls from an interleaved turn", async () => {
+    state.script = seq([
+      { type: "text_delta", delta: "Interleaved-first-reply. " },
+      call(0, "mcp__c__get_weather", '{"city":"Rome"}'),
+      { type: "text_delta", delta: "Interleaved-second-reply." },
+      call(1, "mcp__c__read_files", '{"paths": ["/a"]}'),
+      stop("tool_use"),
+      result(),
+    ]);
+    const r = await postStream(nativeBase, body("R23b interleaved text and calls"));
+    expect(r.status).toBe(200);
     expect(r.done).toBe(true);
+    expect(r.complete).toBe(true);
+    expect(contentOf(r.chunks).join("")).toBe("Interleaved-first-reply. Interleaved-second-reply.");
     const calls = toolCallsOf(r.chunks);
-    expect(calls.get(0)!.first.function.name).toBe("read_files");
-    expect(JSON.parse(calls.get(0)!.args)).toEqual({ paths: ["/a", "/b"] });
-    expect(calls.get(1)!.first.function.name).toBe("y");
-    expect(JSON.parse(calls.get(1)!.args)).toEqual({ q: 1 });
+    expect([...calls.keys()]).toEqual([0, 1]);
+    expect(calls.get(0)!.first.function.name).toBe("get_weather");
+    expect(calls.get(1)!.first.function.name).toBe("read_files");
+    expect(JSON.parse(calls.get(0)!.args)).toEqual({ city: "Rome" });
+    expect(JSON.parse(calls.get(1)!.args)).toEqual({ paths: ["/a"] });
+    expect(r.chunks.at(-1).choices[0].finish_reason).toBe("tool_calls");
+  });
+
+  it("sends result-only text after a tool_use stop", async () => {
+    state.script = seq([
+      call(0, "mcp__c__get_weather", '{"city":"Rome"}'),
+      stop("tool_use"),
+      result("Result-only-reply-text."),
+    ]);
+    const r = await postStream(nativeBase, body("R23b result-only text"));
+    expect(r.status).toBe(200);
+    expect(r.done).toBe(true);
+    expect(r.complete).toBe(true);
+    expect(contentOf(r.chunks).join("")).toBe("Result-only-reply-text.");
+    const calls = toolCallsOf(r.chunks);
+    expect([...calls.keys()]).toEqual([0]);
+    expect(calls.get(0)!.first.function.name).toBe("get_weather");
+    expect(JSON.parse(calls.get(0)!.args)).toEqual({ city: "Rome" });
     expect(r.chunks.at(-1).choices[0].finish_reason).toBe("tool_calls");
   });
 });

@@ -16,6 +16,8 @@ import { metrics } from "./metrics.js";
 import { errorToHttpStatus } from "./openai-compat.js";
 import { DEFAULT_MODEL } from "./models.js";
 import { makeEngine } from "./engine-factory.js";
+import { requestAbort, requestDeadline, respondNdjsonDeadline } from "./request-abort.js";
+import { sseWrite } from "./sse-stream.js";
 import {
   ollamaMessagesToClaudeInput,
   buildOllamaShow,
@@ -115,17 +117,14 @@ async function runOllama(
   spec: RunSpec,
 ): Promise<void> {
   const engine = makeEngine();
-  const abortController = new AbortController();
-  req.on("close", () => abortController.abort());
-  if (req.timeoutSignal) {
-    req.timeoutSignal.addEventListener("abort", () => abortController.abort());
-  }
+  const abortController = requestAbort(req, res);
 
   const options: EngineOptions = {
     cwd: ctx.workingDir,
     permissionMode: "bypassPermissions",
     signal: abortController.signal,
     model: spec.model,
+    timeoutMs: req.timeoutMs,
   };
   if (spec.systemPrompt) options.systemPrompt = spec.systemPrompt;
 
@@ -133,9 +132,7 @@ async function runOllama(
 
   // Build the NDJSON line writer (streaming) with backpressure.
   async function sendLine(obj: unknown): Promise<void> {
-    if (res.writableEnded) return;
-    const ok = res.write(JSON.stringify(obj) + "\n");
-    if (!ok) await new Promise<void>((resolve) => res.once("drain", resolve));
+    await sseWrite(res, JSON.stringify(obj) + "\n");
   }
 
   const chunk = (text: string) =>
@@ -177,12 +174,13 @@ async function runOllama(
           cost = event.cost;
         }
       }
-      await sendLine(final({
+      // An abort during the loop (deadline or disconnect) is not a success.
+      abortController.signal.throwIfAborted();
+      res.end(JSON.stringify(final({
         promptTokens: usage?.input_tokens,
         outputTokens: usage?.output_tokens,
         totalMs: Date.now() - startedAt,
-      }));
-      if (!res.writableEnded) res.end();
+      })) + "\n");
 
       circuitBreaker?.onSuccess();
       metrics.record({
@@ -195,6 +193,8 @@ async function runOllama(
       });
     } else {
       const result = await engine.run(spec.prompt, options);
+      // An abort during the run (deadline or disconnect) is not a success.
+      abortController.signal.throwIfAborted();
       circuitBreaker?.onSuccess();
       metrics.record({
         ts: Date.now(), endpoint: "chat", status: 200,
@@ -213,9 +213,15 @@ async function runOllama(
       })));
     }
   } catch (err) {
+    const deadline = requestDeadline(req.timeoutSignal);
+    if (deadline && abortController.signal.reason === deadline) {
+      respondNdjsonDeadline(req, res, "chat", startedAt, deadline, spec.stream ? "ollama" : undefined);
+      return;
+    }
     const e = err instanceof Error ? err : new Error(String(err));
     if (e.name === "AbortError" || abortController.signal.aborted) {
-      if (!res.writableEnded) res.end();
+      // Client disconnected: end only a response that is still writable.
+      if (!res.writableEnded && !res.destroyed) res.end();
       return;
     }
     const code = err instanceof AgentError ? err.code : undefined;

@@ -65,7 +65,7 @@ export function nativeHistoryName(toolNames: string[], prefix = NATIVE_TOOL_PREF
 
 /** A call name the CLI reported, as the client knows it. */
 export interface ResolvedToolName {
-  /** The name sent to the client. */
+  /** The resolved name, sent to the client only when known. */
   name: string;
   /** The model called an offered tool by its plain name, without the prefix. */
   nameFixed: boolean;
@@ -75,8 +75,8 @@ export interface ResolvedToolName {
 
 /**
  * Resolve a call name taken from the CLI. mcp__c__x, where x is offered, is x.
- * An offered name itself is accepted, counted as a name fix. Any other name is
- * unknown, and is forwarded with a leading mcp__c__ removed.
+ * An offered name itself is accepted, counted as a name fix. An unoffered
+ * name is marked unknown so the route can reject the turn.
  */
 export function resolveNativeToolName(name: string, offered: ReadonlySet<string>): ResolvedToolName {
   const prefixed = name.startsWith(NATIVE_TOOL_PREFIX);
