@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { AgentError } from "../../src/errors.js";
 import {
   openaiToClaudeInput,
+  openaiToAgyInput,
   claudeResultToOpenai,
   makeStreamChunk,
   sseData,
@@ -66,7 +67,7 @@ describe("openai-compat", () => {
       expect(result.prompt).toBe("");
     });
 
-    it("preserves the Claude prompt byte-for-byte from 786ecd7", () => {
+    it("renders function calls and results with call ids in the Claude prompt", () => {
       const result = openaiToClaudeInput({
         messages: [
           { role: "system", content: "Caller system" },
@@ -88,10 +89,80 @@ describe("openai-compat", () => {
       } as any);
       expect(result).toEqual({
         prompt:
-          'Previous conversation context:\nEarlier\n\n[Previous assistant response]: called function(s) lookup({"id":1})\n\n[Result of function lookup]: Found\n\n---\n\nCurrent message:\nNow answer',
+          'Previous conversation context:\nEarlier\n\ncalled function(s):\n- lookup({"id":1}) (call id call_1)\n\n[Result of function lookup (call id call_1)]: Found\n\n---\n\nCurrent message:\nNow answer',
         systemPrompt: "Caller system",
         isMultimodal: false,
       });
+    });
+  });
+
+  describe("shared transcript rendering", () => {
+    // One transcript fed to both engines. The last user message is the current turn.
+    const mapName = (name: string): string => `mapped_${name}`;
+    const fixture = {
+      messages: [
+        { role: "user", content: "Start" },
+        {
+          role: "assistant",
+          content: "Checking",
+          tool_calls: [
+            { id: "call_1", type: "function", function: { name: "lookup", arguments: '{"id":1}' } },
+            // Deliberately missing id: the public type requires one.
+            { type: "function", function: { name: "search", arguments: '{"q":"x"}' } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_1", name: "lookup", content: "Found" },
+        { role: "tool", tool_call_id: "call_2", content: "Only id" },
+        { role: "tool", name: "search", content: "Only name" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call_3", type: "function", function: { name: "fetch", arguments: "{}" } }],
+        },
+        { role: "tool", tool_call_id: "call_3", name: "fetch", content: "Done" },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Alpha" },
+            { type: "text", text: "Beta" },
+          ],
+        },
+        { role: "user", content: "Final" },
+      ],
+    } as any;
+
+    // Rendered earlier messages, in order.
+    const expectedParts = [
+      "Start",
+      '[Previous assistant response]: Checking\ncalled function(s):\n- mapped_lookup({"id":1}) (call id call_1)\n- mapped_search({"q":"x"})',
+      "[Result of function mapped_lookup (call id call_1)]: Found",
+      "[Result of call id call_2]: Only id",
+      "[Result of function mapped_search]: Only name",
+      "called function(s):\n- mapped_fetch({}) (call id call_3)",
+      "[Result of function mapped_fetch (call id call_3)]: Done",
+      "[Previous assistant response]: Alpha\nBeta",
+    ];
+
+    it("renders the shared transcript for Claude with the context separator", () => {
+      const result = openaiToClaudeInput(fixture, { toolName: mapName });
+      expect(result.prompt).toBe(
+        `Previous conversation context:\n${expectedParts.join("\n\n")}\n\n---\n\nCurrent message:\nFinal`,
+      );
+    });
+
+    it("renders the shared transcript for agy as unlabelled history and prompt", () => {
+      const result = openaiToAgyInput(fixture, { toolName: mapName });
+      expect(result.history).toBe(expectedParts.join("\n\n"));
+      expect(result.prompt).toBe("Final");
+      expect(result.history).not.toContain("Previous conversation context:");
+      expect(result.prompt).not.toContain("Current message:");
+    });
+
+    it("renders identical message text for Claude and agy", () => {
+      const claude = openaiToClaudeInput(fixture, { toolName: mapName });
+      const agy = openaiToAgyInput(fixture, { toolName: mapName });
+      expect(claude.prompt).toContain(agy.history);
+      expect(claude.systemPrompt).toBe(agy.systemPrompt);
     });
   });
 

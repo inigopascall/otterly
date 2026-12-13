@@ -27,6 +27,8 @@ const header = "---\nname: otterly\ndescription: Plain chat model with no tools.
 const settings = '{"toolPermission":"strict","disableSlashCommands":true,"permissions":{"allow":[],"ask":[],"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","command(*)","mcp(*)"]}}';
 /** The long argument the fake sends with NATIVE_MANY; the same literal as in fake-agy.mjs. */
 const LONG = 'Line "quoted" \\ back\\slash ```fence``` ${x} naïve café — ü\n'.repeat(15);
+/** The instruction the native agent file carries about the toolSummary argument. */
+const SUMMARY_RULE = "Every tool call must include the toolSummary argument, a one-line summary of what the call is for.";
 
 const TOOLS = [
   { type: "function", function: { name: "get_weather", description: "Get the weather in a city.", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } },
@@ -309,7 +311,7 @@ describe("the agy adapter in native client-tool mode", () => {
       expect(hooks.PreInvocation[0].command).toMatch(new RegExp(`^${process.execPath} \\S+pre-invocation\\.mjs \\S+hooks\\.ndjson$`));
       expect(run.hookScriptsExist).toBe(true);
       expect(run.settings).toBe(settings);
-      expect(run.agent).toBe(header + "You are a helpful assistant.");
+      expect(run.agent).toBe(header + "You are a helpful assistant." + "\n\n" + SUMMARY_RULE);
       expect(run.servedTools).toEqual(TOOLS);
       expect(lines[0]).toMatchObject({ type: "system", subtype: "init", tools: ["mcp__c__get_weather", "mcp__c__file_write"], mcp_servers: [{ name: "c", status: "connected" }], permissionMode: "dontAsk" });
       expect(lines.at(-1)).toMatchObject({ type: "result", subtype: "success" });
@@ -388,6 +390,65 @@ describe("native client-tool mode through /v1/chat/completions on agy", () => {
     expect(out.error).toMatchObject({ code: 502, message: expect.stringMatching(/not refused/) });
   });
 
+  it.each([
+    ["NATIVE_REJECT_FOUR", 4, ""],
+    ["NATIVE_REJECT_FIVE", 5, ""],
+    ["NATIVE_REJECT_WITH_TEXT", 4, "Retrying with summaries."],
+  ])("returns the hook's calls in order after agy rejects the client steps on %s", async (sentinel, count, text) => {
+    const written = vi.spyOn(process.stdout, "write");
+    const response = await chat(await start(), sentinel);
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain("data: [DONE]");
+    const out = await sse(new Response(body));
+    expect(out.error).toBeUndefined();
+    expect(out.finish).toBe("tool_calls");
+    expect(out.content).toBe(text);
+    expect(out.calls.map((c) => c.name)).toEqual(Array.from({ length: count }, () => "file_write"));
+    out.calls.forEach((c, i) => expect(JSON.parse(c.args)).toEqual({ filePath: `notes/${i + 1}.md`, content: LONG }));
+    expect(spawns()).toHaveLength(1);
+    const lines = written.mock.calls
+      .map((c) => String(c[0]))
+      .flatMap((s) => s.split("\n"))
+      .filter((l) => l.includes("stream_dropped_for_retry"));
+    expect(lines).toHaveLength(0);
+  });
+
+  it.each([
+    ["NATIVE_MIXED_BATCH", "mixes hook-denied"],
+    ["NATIVE_UNMATCHED_ERROR", "no hook record and no invalid-arguments rejection"],
+    ["NATIVE_BAD_STEP_IDX", "has no matching client step"],
+    ["NATIVE_DUP_STEP_IDX", "duplicate stepIdx"],
+    ["NATIVE_DUP_CALL_ID", "duplicate toolCall.id"],
+    ["NATIVE_MISSING_STEP_INDEX", "missing or invalid step index"],
+    ["NATIVE_MISSING_HOOK_INDEX", "missing or invalid stepIdx"],
+    ["NATIVE_HOOK_NAME_MISMATCH", "mcp_c_get_weather"],
+  ])("drops the stream for a retry, naming the reason, on %s", async (sentinel, reason) => {
+    const written = vi.spyOn(process.stdout, "write");
+    const url = await start();
+    await expect((async () => (await chat(url, sentinel)).text())()).rejects.toThrow();
+    expect(spawns()).toHaveLength(1);
+    const lines = written.mock.calls
+      .map((c) => String(c[0]))
+      .flatMap((s) => s.split("\n"))
+      .filter((l) => l.includes("stream_dropped_for_retry"));
+    expect(lines).toHaveLength(1);
+    const entry = JSON.parse(lines[0]);
+    expect(entry.message).toBe("stream_dropped_for_retry");
+    expect(String(entry.reason)).toContain(reason);
+    if (sentinel === "NATIVE_HOOK_NAME_MISMATCH") expect(String(entry.reason)).toContain("mcp_c_file_write");
+  });
+
+  it("carries the toolSummary instruction in a native agent file and not in a non-native one", async () => {
+    const url = await start();
+    await sse(await chat(url, "NATIVE_NONE"));
+    const native = spawns().find((s) => s.mcpConfig)!;
+    expect(native.agent).toContain(SUMMARY_RULE);
+    await sse(await chat(url, "plain question", []));
+    const plain = spawns().find((s) => s.mcpConfig === undefined)!;
+    expect(plain.agent).not.toContain(SUMMARY_RULE);
+  });
+
   it("serves a list that needed fitting whole, with the fitted reference in the agent file", async () => {
     const tools = syntheticTools();
     const fitted = fitAgyTools(tools)!;
@@ -434,8 +495,9 @@ describe("native client-tool mode through /v1/chat/completions on agy", () => {
     // The history travels in the spawned agent's file; stdin carries only the latest message.
     expect(prompts()).toEqual(["NATIVE_NONE"]);
     const agent = spawns().find((s) => s.mcpConfig)!.agent as string;
-    expect(agent).toContain('called function(s) mcp_c_get_weather({"city":"Lisbon"})');
-    expect(agent).toContain("[Result of function mcp_c_get_weather]: Sunny, 21 C");
+    expect(agent).toContain('called function(s):\n- mcp_c_get_weather({"city":"Lisbon"}) (call id call_1)');
+    expect(agent).toContain("[Result of function mcp_c_get_weather (call id call_1)]: Sunny, 21 C");
+    expect(agent).not.toContain("[Previous assistant response]: called function(s)");
     expect(agent).not.toContain("mcp__c__");
   });
 
@@ -455,7 +517,7 @@ describe("native client-tool mode through /v1/chat/completions on agy", () => {
     expect(out.finish).toBe("stop");
     const run = spawns().find((s) => s.mcpConfig)!;
     expect(run.agent).toBe(
-      header + "Answer tersely." + "\n\n" + fitted.reference + "\n\n# Previous conversation context\n" +
+      header + "Answer tersely." + "\n\n" + SUMMARY_RULE + "\n\n" + fitted.reference + "\n\n# Previous conversation context\n" +
       [earlierUser, "[Previous assistant response]: Earlier reply", "Another question", "[Previous assistant response]: Another reply"].join("\n\n"),
     );
     expect(prompts()).toEqual(["NATIVE_NONE"]);
@@ -472,9 +534,10 @@ describe("native client-tool mode through /v1/chat/completions on agy", () => {
       { role: "tool", tool_call_id: "call_2", name: "file_write", content: "B" },
     ]));
     expect(out.error).toBeUndefined();
-    expect(prompts()).toEqual(["[Result of function mcp_c_get_weather]: A\n\n[Result of function mcp_c_file_write]: B"]);
+    expect(prompts()).toEqual(["[Result of function mcp_c_get_weather (call id call_1)]: A\n\n[Result of function mcp_c_file_write (call id call_2)]: B"]);
     const agent = spawns().find((s) => s.mcpConfig)!.agent as string;
-    expect(agent).toContain("[Previous assistant response]: called function(s) mcp_c_get_weather(");
+    expect(agent).toContain("called function(s):\n- mcp_c_get_weather(");
+    expect(agent).not.toContain("[Previous assistant response]: called function(s)");
     expect(agent).not.toContain("[Result of function");
   });
 

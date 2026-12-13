@@ -222,8 +222,8 @@ describe("R13 engine options for an eligible request", () => {
     expect(options.effort).toBe("medium");
     expect(options.structured429ForOpenAI).toBe(true);
     expect(options.cwd).toBe("/tmp");
-    expect(prompt).toContain('[Previous assistant response]: called function(s) mcp__c__get_weather({"city":"Paris"})');
-    expect(prompt).toContain("[Result of function mcp__c__get_weather]: Sunny");
+    expect(prompt).toContain('called function(s):\n- mcp__c__get_weather({"city":"Paris"}) (call id call_prev)');
+    expect(prompt).toContain("[Result of function mcp__c__get_weather (call id call_prev)]: Sunny");
     expect(prompt).not.toContain("=== REMINDER ===");
     expect(prompt).not.toContain("You can call the following functions");
     expect(prompt).not.toContain("=== USER REQUEST ===");

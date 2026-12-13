@@ -10,7 +10,7 @@ verified_by: workdonkey
 This is a mental model of Otterly for an AI or engineer working on this fork,
 not a code inventory. It explains what the server is, what it does and does not
 guarantee, and where to start reading. Trust the source over this guide for
-exact flags, field names and numbers.
+exact flags, field names, numbers and line positions.
 
 ---
 
@@ -21,12 +21,12 @@ delegates inference and the account to a vendor CLI the user has already signed
 in to (Claude Code, or Antigravity's `agy`). It makes no billing guarantees;
 what a request costs is the vendor account's business.
 
-- Use one server engine per process. `startApiServer` guards against
-  overlapping Claude and agy servers in one process. This is a guard, not a
-  permanent process type. `OTTERLY_ENGINE` (CLI) or the `engine` option of
-  `startApiServer` picks the engine; there is no per-request routing. The
-  explicit `claude` library export is a separate Claude client, and the guard
-  makes no claim about it.
+- One engine per server. `OTTERLY_ENGINE` (CLI) or the `engine` option of
+  `startApiServer` picks it; there is no per-request routing. A process cannot
+  mix listeners of different engines, and only one agy server may run in a
+  process. Several Claude servers are permitted, but they share process-wide
+  state. The explicit `claude` library export is a separate Claude client the
+  guard makes no claim about.
 - In one-shot OpenAI chat, Claude receives flattened conversation history on
   stdin; agy separates earlier context from the latest turn (§5). A `Session`
   carries successive turns in one conversation.
@@ -37,42 +37,26 @@ what a request costs is the vendor account's business.
 
 ## 2. Security Posture
 
-- **The CLI flags are controls, not a sandbox.** Claude receives a replacement
-  system prompt: the caller's text if provided, a neutral default otherwise;
-  the OpenAI route can append a JSON instruction (`src/engine.ts:119–124`,
-  `src/server/routes-openai.ts:441–447`). For agy, the effective system prompt goes
-  in the agent file, with an agy default when none is supplied
-  (`src/agy.ts:254,402–407`). Ordinary server Claude over HTTP and
-  the WebSocket disables built-in tools, personal settings and MCP, and native
-  mode uses its own separate fixed controls. A library caller must opt in
-  explicitly (a non-empty tool list or MCP servers). An explicit library MCP
-  opt-in turns safe mode off so the servers actually load. See
-  `buildCLICommand` in `src/engine.ts`.
-- **Permissions.** A library `onPermission` handler sees permission requests
-  only. An unexpected permission request with no handler is denied. Some runs
-  never prompt (for example read-only tools), so the handler is not a complete
-  audit of what ran.
-- **Text-bridge guard.** With client tools in the Claude text bridge (not
-  Claude built-ins enabled), the guard detects reported built-ins and tool-use
-  events and rejects the reply. It is detection, not proof that nothing ran.
-- **Auth.** `OTTERLY_API_KEY` protects inference HTTP POSTs, `GET /api/quota`
-  and the `/ws` upgrade. The `/ws` upgrade accepts either a Bearer token or an
-  encoded `api_key` query parameter; the playground uses the query parameter.
-  It is not a perimeter: discovery, status and metrics routes stay public. See
-  `src/server/middleware.ts`.
-- **Rate-limit identity.** The rate limiter sits on the protected HTTP POST
-  pipeline. That includes unmatched POSTs but not the metadata routes that
-  are handled before it, and it does not apply to the WebSocket. By default
-  the limiter keys on the direct peer address. `OTTERLY_TRUST_PROXY=1` takes
-  the client identity from forwarding headers; opt in only behind a trusted
-  proxy that controls the first forwarded address. Trusting the header without
-  such a proxy lets a client choose its own identity
-  (`src/server/index.ts:348–419`, `src/server/middleware.ts:90–99`).
-- **Network binding and scratch space.** An unset host binds all interfaces,
-  so bind to loopback unless there is a reason not to
-  (`otterly serve --host 127.0.0.1`, or the `host` option). The default
-  Claude scratch path is shared and is not checked to be empty. agy instead
-  uses a fresh temporary directory for each run or session.
+The CLI isolation controls are not a sandbox. Ordinary Claude HTTP and
+WebSocket runs disable built-in tools, personal settings and MCP; native Claude
+HTTP loads only the request-scoped placeholder. A library caller opts in to
+tools explicitly, and opting in to MCP turns safe mode off so those servers
+load.
+
+A library permission callback observes permission prompts, not every tool use,
+so it is not a complete audit. A text-bridge rejection is detection, not proof
+that nothing ran.
+
+Configure `OTTERLY_API_KEY` to protect inference, quota and the WebSocket
+upgrade. Public discovery and status routes are not an auth check. Avoid
+logging URLs that carry the key, and do not expose the loopback API
+unintentionally: an unset host binds all interfaces, so bind to loopback unless
+there is a reason not to.
+
+Trust forwarded identity (`OTTERLY_TRUST_PROXY`) only behind a proxy that sets
+the first forwarded address; otherwise a client can choose its own identity.
+The default Claude scratch directory is shared and not necessarily empty.
+Entry points: `src/engine.ts`, `src/server/index.ts`.
 
 ---
 
@@ -92,44 +76,40 @@ behaviour are described in §2.
 
 ## 5. Transport
 
-**Claude.** Conversation goes to the CLI over stream-json stdin; the system
-prompt stays in argv. Verified startup runs an ordinary probe, and adds a
-separate native probe when native mode is enabled. Both probes check isolation
-without model inference.
+**Claude.** Claude receives the conversation over stdin and the system prompt
+in argv. With verification on, the ordinary startup probe checks its own flags
+and empty tool and MCP inventories. Enabling native mode then requires a
+separate native probe to pass. Neither makes an inference call.
 
-**agy startup.** Verified startup requires a good model catalogue and a
-successful quota check before its inference probe. The probe makes real
-inference and uses allowance, and prefers a `-low` model; enabling native mode
-adds a tool round trip, which also uses allowance. The first listed model is
-the default for inference. `verifyCli: false` skips the inference probes, but
-CLI discovery is still attempted, and model discovery runs only if the CLI is
-found. If catalogue discovery fails there, the initial catalogue stays empty
-and startup is not blocked (`src/server/index.ts:209–242`,
-`src/agy/server.ts:34–61,148–168`, `src/agy/models.ts:17–21`,
-`src/server/models.ts:46–49`).
+**agy startup.** Verified agy startup requires model discovery and a quota
+check before a real inference probe. Native mode adds a real tool round trip;
+both spend account allowance. With `verifyCli: false`, Otterly still looks for
+the binary and queries its model catalogue if found; discovery failure does not
+block startup, and the startup quota and inference checks are skipped.
 
 **agy adapter.** The adapter translates agy output into the same event
 machinery. Real init validates strict permissions and the agent; the built-in
-tool inventory it reports is not a grant, and ordinary task bookkeeping is
-allowed. Each run gets a fresh workspace. The model catalog comes from
-`agy models`; a failed refresh keeps the last good catalog. The agy adapter
-does not stream reasoning text, and a model-ID suffix overrides effort.
-Otterly asks agy to delete only conversations it creates and whose ID it sees;
-it keeps resumed conversations.
+tool inventory it reports is not a grant. Each run gets a fresh workspace. The
+catalogue comes from `agy models`; a failed refresh keeps the last good one.
+The adapter does not stream reasoning text. Otterly requests deletion only for
+a non-resumed run whose conversation ID it saw.
 
-**Bounded stdin.** A single long stdin message to agy was observed to be
-truncated without an error being reported. That observation is the rationale
-for bounding input; the cap itself is Otterly's. When starting an agy child
-for OpenAI chat, Otterly puts earlier messages in `agent.md` after the system
-text and any Tool reference, and sends only the latest message or consecutive
-trailing tool results on stdin, with text-bridge instructions when applicable.
+**Shared transcript.** Both engines use one role-tagged renderer. It keeps
+assistant text alongside tool calls, joins assistant text parts with newlines,
+and carries call IDs on calls and results when supplied, so the model can pair
+them without relying on order. Missing names and IDs are not inferred; native
+mode rewrites offered names to those the engine shows the model.
 
-If the opening turn exceeds the stdin cap, Otterly puts it at the end of the
-agent-file history and sends a short instruction to answer it. A later `Session`
-turn over the cap is rejected before it reaches the child, without restarting
-the child or rewriting the agent file. The running child already holds the
-conversation, so on reuse Otterly sends only the current turn. See
-`src/agy.ts:147–171,372–378` and `tests/agy-transport.test.ts:117–164`.
+**Bounded stdin (agy).** Otterly bounds what it sends on stdin to agy; the cap
+is Otterly's own. When starting an agy child for OpenAI chat, earlier messages
+go in `agent.md` after the system text and any Tool reference, and stdin
+carries only the latest message or the consecutive trailing tool results, with
+text-bridge instructions when applicable. If the opening turn exceeds the cap,
+it is placed at the end of the agent-file history and a short instruction to
+answer it is sent. A later `Session` turn over the cap is rejected before it
+reaches the child, without restarting the child or rewriting the agent file.
+The running child already holds the conversation, so on reuse only the current
+turn is sent. See `src/agy.ts` and `tests/agy-transport.test.ts`.
 
 ---
 
@@ -140,10 +120,10 @@ The tracked 9router file `zbook/otterly@.service` and the runbook
 names, config and the build, restart and verification procedure; read them
 rather than a copy here. The intent is that the instances run one shared build.
 Each instance's environment file selects its account and may override the
-engine; an instance that does not select an engine inherits the Claude
-default. The template enables native mode (`OTTERLY_NATIVE_TOOLS=1`), which
-affects eligible requests only (§13), and an instance opts out by setting it to
-`0` in its env file (`EnvironmentFile=` wins). Only Inigo restarts.
+engine; an instance that does not select an engine inherits the Claude default.
+The template enables native mode (`OTTERLY_NATIVE_TOOLS=1`), which affects
+eligible requests only (§13); an instance opts out by setting it to `0` in its
+env file (`EnvironmentFile=` wins). Only Inigo restarts.
 
 ---
 
@@ -164,207 +144,132 @@ version baseline.
 
 ## 8. Request Tracing
 
-Enable tracing before starting the server (`OTTERLY_TRACE=1` or
-`OTTERLY_TRACE_DIR`). Prompts, output and tool arguments are sensitive. Use a
-dedicated directory: retention prunes child directories by modification time
-when their names match the generated timestamp-and-id shape, with no check of
-who created them (see `src/server/trace.ts`). Other entries are left alone.
-Verbose diagnostics (`OTTERLY_LOG_VERBOSE=1`) log excerpts even without file
-tracing. With tracing on, logs also go to `otterly.log`.
+Enable tracing before starting the server with `OTTERLY_TRACE_DIR`, and use a
+dedicated directory: retention deletes entries by age and generated name shape,
+with no check of who created them. Prompts, output and tool arguments in traces
+are sensitive, as are the excerpts that verbose logging writes.
 
-To localise a text problem, compare stages within one trace of one request.
-On the buffered path, compare the aggregation artifacts `run-text-blocks.txt`
-and `run-final.txt`. On the streaming path, where both files exist, compare the
-route's `engine-text.txt` with `stream-sent.txt`; the latter is what was handed
-to the writer, not proof the client received it (`src/server/sse-stream.ts:15–31,91–95`,
-`src/server/routes-openai.ts:804–816,1111–1120,1440–1464`). Do not compare
-across the buffered and streaming paths. The request fingerprint correlates a
-retry with its earlier attempt. For native mode inspect
-`native-mcp.log.ndjson`; for agy also inspect `agy-mcp-config.json` and
-`agy-hooks.ndjson` when they were written. A missing file is not negative
-evidence (`src/agy.ts:749–754`).
+To localise a problem, compare stages of the same attempt. What the server
+handed to the writer is not proof the client received it, and a missing
+artifact is not evidence that something did not happen. Entry points:
+`src/server/trace.ts` and the chat route in `src/server/routes-openai.ts`.
 
 ---
 
 ## 9. Timeouts and Progress
 
 Three clocks differ: time queued, the HTTP deadline that starts after
-admission, and child idle time.
+admission, and child idle time. Timeout and idle are separate outcomes.
 
-- A request whose queue admission expires gets HTTP 408. The HTTP clock starts
-  on admission, so the execution timer starts at queue admission. Per-request
-  HTTP deadlines and disconnects cancel one-shot runs, but do not cancel reused
-  session turns. WebSocket cancel messages and socket close cancel sessions
-  separately.
-- Idle counts stdout activity and streamed stdin activity. Session input and
-  Claude permission waits are exempt. Stderr and SSE keepalives are not proof
-  of progress.
-- On the one-shot OpenAI stream paths, an idle child is dropped for retry. The
-  retry is bounded, and when the cap is reached the stream ends with an
-  in-stream error. A buffered hard timeout gives HTTP 504. An open stream that
-  hits its hard deadline ends with an SSE error payload carrying code 504.
-- A one-shot buffered Ollama or native request that hits its deadline gets
-  HTTP 504. A streamed one ends with a terminal NDJSON error and no success
-  terminal. Idle remains an ordinary error. These rules cover one-shot
-  requests; other routes and reused sessions behave as their current source
-  does, so check it rather than assuming the same outcome.
-- A one-shot child has a hard timer as a backstop, and the wrapper reaps child
-  processes. A `Session` waits between turns without a hard cap.
-- The startup banner prints the request, stream and idle settings, not queue
-  wait (`src/server/index.ts:450–476,607–609`,
-  `src/server/routes-openai.ts:498–523`, `src/engine.ts:721–729`,
-  `src/agy.ts:280–282`). agy can be quiet for long stretches, so silence from
-  agy is not proof of a stall.
+Per-request cancellation (deadline or disconnect) applies to one-shot runs, not
+to reused `Session` turns; WebSocket lifetime is separate. Idle exempts session
+input and Claude permission waits. Silence and SSE keepalives are not proof of
+progress or of a stall, since agy can be quiet for long stretches.
 
-Read the source for timer values, log fields and the outcome of each stop;
-there is no universal timeout outcome.
+A streamed request and a buffered one reach their timeout differently, and
+Ollama and native routes differ again. Read the relevant route for the outcome
+of each stop; there is no universal timeout outcome.
+
+On one-shot OpenAI streams, an idle child triggers a drop for a client retry
+while attempts remain. The failure that exhausts that budget ends with an SSE
+error instead. A later matching request already at the cap is refused after
+queue admission and validation, before inference (see §11).
 
 ---
 
 ## 10. Reasoning Effort
 
-Only the one-shot OpenAI chat route defaults to medium. For agy, a model-ID
-suffix takes precedence. Reused sessions keep their construction options.
-Mapping beyond this is engine-specific; make no vendor-wide promise.
+For agy, a model-ID suffix takes precedence over any other effort setting, and
+reused sessions keep their construction options. Mapping beyond this is
+engine-specific; make no vendor-wide promise.
 
 ---
 
 ## 11. Streamed Responses
 
 **Text bridge.** The bridge asks for tool calls as text and parses or repairs
-them into OpenAI `tool_calls`. It wraps the user turn with a definite
-instruction because Claude can ignore a directive that lives only in the system
-prompt. A trailing reminder sits near generation even when the input is long.
-The bridge can stream provisional tool calls; a parser with repair then checks
-the finished reply and reconciles the streamed calls against it. An unrepairable
-buffered intent gives HTTP 502; a streamed one gets a bounded retry. For
-`<invoke>` intent detection, fenced and inline code is ignored. Detection of the
-dedicated JSON envelope is separate and does accept a whole-reply JSON fence.
-Native calls are buffered until accepted. They are emitted only after a valid
-turn, and only when every call carries an offered tool name or an accepted
-plain match. A malformed or unoffered call rejects the whole attempt; calls are
-not filtered one by one.
+them into OpenAI `tool_calls`. It wraps the user turn in an instruction and
+adds a reminder near the end, because a directive that lives only in the system
+prompt can be ignored. Streamed calls are provisional; native calls are
+accepted only under §13. The bridge detects and repairs candidate malformed
+tool calls, which is distinct from ordinary prose that merely mentions a call.
 
-**Retry ledger.** Otterly deliberately drops some failed streams so that a
-client can choose to resend the HTTP request. It never replays those requests
-itself, and it makes no promise about client behaviour. Claude Code can retry
-its own upstream call independently, which is distinct.
+**Retry ledger.** Otterly deliberately drops some failed streams so a client
+can choose to resend the HTTP request. The server never replays those requests
+itself and makes no promise about client behaviour. Claude Code retrying its
+own upstream call, and vendor internal retries, are separate from this.
 
-Each process keeps a bounded, short-lived ledger of selected settled failures
-(including marked SSE errors, dropped streams, timeouts and HTTP 5xx; a
-success clears the record), keyed by the serialized OpenAI model, messages and tools. An eligible dropped
-stream is recorded so the client may resend. When a recent settled failure for
-the same key has reached the cap, the request is refused before inference
-starts (not before every CLI command). Entries expire, and old ones are also
-evicted to keep the ledger bounded. Concurrent matching requests can all enter
-before any of them settles, so the ledger limits repeats but is not a lock. The
-retry notice is emitted in `reasoning_content`; it is not agy reasoning. An
-in-stream error, a hard deadline, and an eligible dropped stream are handled
-differently. A recognized agy schema error ends the SSE stream normally with
-an error and DONE; it counts to the ledger but not the breaker, with no text
-fallback (`src/server/retry-notice.ts:122–137`,
-`src/server/sse-stream.ts:114–131`,
-`src/server/routes-openai.ts:1059–1069`). See `src/server/retry-notice.ts:26–90`,
-`src/server/routes-openai.ts:390–405` and `src/server/index.ts:392–400,447–493`.
+Each process keeps a bounded, short-lived ledger of selected settled failures.
+When recent settled failures for the same model, messages and tools have
+reached the cap, the request is refused before inference starts.
+Concurrent matching requests can all enter before any settles, so the ledger
+limits repeats but is not a lock; a prior failure does not lock out a request.
+Entry points: `src/server/retry-notice.ts`, `src/server/sse-stream.ts`,
+`src/server/routes-openai.ts`.
 
 ---
 
 ## 12. Subscription Quota
 
-`GET /api/quota` reports a cached, normalized snapshot of what the CLI last
-said, refreshed through a shared probe. It may blend newer inference events
-and cached probe observations with expired-window normalization. It is not a
-raw or live guarantee.
-Before HTTP inference, an active hold can make the request wait for that shared
-refresh, and Otterly sends a quota HTTP 429 with Retry-After only if the hold
-still applies afterwards. This happens before the stream or run starts and
-charges no breaker. Once SSE has started an HTTP reply cannot become a 429;
-answering early lets 9router fail over using its own timing. There is no hold
-on the WebSocket.
+`GET /api/quota` reports a normalized snapshot and can refresh it through the
+CLI when due. It is not a live measurement of remaining allowance. Do not
+assume every reply has a quota event or a particular vendor shape.
 
-Holds expire at the reset time, or at a fallback deadline where applicable;
-the Claude Fable spend hold uses its own deadline. An older probe cannot clear
-a newer hold. Claude can hold for the whole account or for Fable alone. The
-Fable check uses the incoming named model, even when the request carries a
-session ID, so a session ID gives no exemption from a hold that actually
-applies to the submitted body. Qualifying newer evidence can clear a hold early; for agy, a later probe with
-room can do so, and the probe must start after the hold. Claude evidence can
-also narrow a hold to Fable (`src/server/quota.ts:173–195,329–355,400–437`,
-`src/server/agy-quota.ts:280–297`). Bucket selection is a
-source detail; read `src/server/agy-quota.ts` rather than relying on a copy
-here. Do not assume every reply has a quota event or a particular vendor
-shape. Entry points: `src/server/quota.ts` and `src/server/agy-quota.ts`; see
-also `src/server/index.ts:311–319,392–400,434–442`.
+Quota holds are managed separately from routing and from the rate limit. Before
+HTTP inference, an active hold can make the request wait for a refresh, and
+Otterly sends a quota HTTP 429 with Retry-After only if the hold still applies
+afterwards. This is a refusal before inference and charges no breaker; once SSE
+has started a reply cannot become a 429. Answering early lets 9router fail over
+on its own timing. There is no hold on the WebSocket.
+
+Claude can hold for the whole account or for the named Fable model alone. The
+Fable scope follows the incoming named model even when the request reuses a
+session. A hold ends by expiry or early clearance. For agy, only a probe that
+started after the hold and finds positive remaining allowance in every bucket
+of a nonempty primary group clears it early. Entry points:
+`src/server/index.ts`, `src/server/quota.ts`, `src/server/agy-quota.ts`.
 
 ---
 
 ## 13. Native Client-Tool Mode
 
-**Why.** A trained tool interface is more reliable than asking for prose JSON,
-and the client executes the tools. Native mode applies only when enabled, to
-eligible streamed one-shot chat completions with a non-empty set of uniquely
-named, allowed OpenAI function tools and an unset or `auto` tool choice. It
-never applies to `Session` or the WebSocket. When native was requested and
-tools were offered, `native_tools_fallback` is logged when tracing or verbose logging is on; look
-for it to find why a request fell back (`src/server/logger.ts`).
-Otherwise, the text bridge applies only if tools are offered and the tool
-choice is not `none`. The placeholder serves tool definitions and refuses
-calls; it never executes client tools. See `src/server/native-tools.ts`.
+Native mode exists because a trained tool interface is more reliable than
+asking for prose JSON, and the client executes the tools. The placeholder
+serves tool definitions and refuses calls; it never executes client tools.
+Eligibility is decided in code (see `src/server/native-tools.ts`): it applies
+only when enabled, to streamed one-shot chat whose function tools have
+compatible, unique names and whose tool choice is unset or `auto`, and never to
+`Session` or the WebSocket. With tracing or verbose logging on, the chat route
+records why a request offering tools fell back when native mode was enabled.
+Native tool calls are buffered and emitted only when the whole attempt is
+valid; a malformed or unoffered call rejects the attempt rather than being
+filtered.
 
-**Claude.**
-- One vendor turn. Per-request placeholder MCP schemas are loaded; the CLI
-  refuses without prompts. A call that reaches the placeholder is logged,
-  answered with an error, and invalidates the response, so no calls are sent.
-- Claude runs restricted rather than in safe mode, because safe mode is not
-  safe for MCP: it prevents the placeholder from loading
-  (`src/engine.ts:180–220`). Inventory and refusal checks apply.
-- Streamed argument fragments are accumulated, because the consolidated
-  assistant input can differ from what was streamed; calls are therefore not
-  taken from the consolidated event (`src/engine.ts:1140–1147`,
-  `tests/engine-native-tools.test.ts:80–102,156–169`).
-- A normal `error_max_turns` after the tool stop is expected.
-- Each call is checked to be a JSON object, with an empty object as the
-  default and top-level coercion; there are no full schema checks. Names are
-  mapped, then the call is emitted (`src/server/routes-openai.ts:1188–1232`).
-- When the CLI retries the upstream call before any reply text, its retry event
-  discards attempt-local state. After reply text has started, the attempt is
-  dropped for a client retry (`src/server/routes-openai.ts:1033–1048`).
-- Reading stops at `max_tokens` or a refusal so a follow-up is not treated as
-  another turn, and the calls are discarded and not forwarded. `max_tokens`
-  ends the reply with `length` and a note to reduce the work, with no retry. A
-  classifier `refusal` drops the attempt for a fresh sample until the last
-  attempt, then ends with `stop` and an explanatory note.
+**Claude.** Claude runs restricted rather than in safe mode, because safe mode
+prevents the placeholder MCP from loading. Arguments come from the raw
+streamed fragments, which are authoritative over the consolidated event.
+Isolation failures differ from an incomplete reply. An output-limit stop ends
+the reply without a retry, while a classifier refusal drops the attempt for a
+fresh sample while retry budget remains. If no retry remains, the refusal
+finishes with an explanatory note and no calls.
 
-**agy.** Start at `src/agy/native.ts`.
-- The workspace MCP config registers a placeholder and marks every client tool
-  eager. The `agent.md` front matter sets `tools: []`; the empty list is
-  intentional. The Tool reference precedes the conversation history in the
-  agent file (§5). `agy` builds the toolbox before inference, so a rejected
-  schema aborts setup.
-- Schema handling (`src/agy/schema.ts`): where an equivalent form is
-  supported, Otterly rewrites unsupported Go RE2 patterns in `pattern` and
-  `patternProperties`; where a recognized form is incompatible, it omits the
-  keyword or entry and leaves a note. Everything else is left for the CLI to
-  validate; Otterly does not guarantee validator coverage. Original rules go to
-  the model in the Tool reference as guidance, not enforcement.
-- Budget fitting is separate: it moves description text only. If the offered
-  tool set still exceeds the budget after fitting, Otterly falls back to the
-  text bridge, which avoids agy's silent dropping of oversized tool sets.
-- A remaining vendor toolbox error in the recognized format, on the native
-  path, names the offered tool and ends the SSE stream with an error rather
-  than dropping the response for retry.
-- Hooks (`src/agy/native.ts:292–306,377–447,544–554`,
-  `src/agy.ts:503–527,575–595,601–656`): a `PreToolUse` hook records the full
-  arguments and denies the call. Step arguments in the stream can be clipped.
-  Client steps must end in ERROR and are reconciled with the hook records by
-  name and order after a SUCCESS result; step arguments are never used. A tool whose direct top-level
-  `properties.toolSummary` is declared is excluded from native. The injected
-  `toolSummary` argument is stripped. `PreInvocation` ignores invocation zero
-  and terminates only a subsequent invocation, and only with a previously
-  captured client call. Independent
-  settings still deny MCP execution if a hook fails. Missing or mismatched call
-  records enter the bounded retry path; a call that reaches the placeholder
-  fails isolation. The synthesized model-tool inventory is not
-  evidence that the toolbox loaded; the real init agent and permission mode
-  are vetted separately. Claude's refusal and `max_tokens` handling does not
-  apply.
+**agy schemas.** Start at `src/agy/native.ts`. Recognized unsupported regexes
+are rewritten or removed, with a note left as guidance for the model; this is
+not validation, and the CLI validates the rest. Description fitting is separate.
+An oversized tool set is never partly exposed: if it cannot fit, Otterly falls
+back to the text bridge. A recognized toolbox schema rejection names the tool
+and ends the stream with an error, with no retry or bridge fallback.
+
+**agy hooks.** The hook log holds the full arguments, so the adapter uses it
+rather than the stream's argument copies; the fixture models how long arguments
+are clipped. A hook record is accepted only when it matches a denied step by
+step index and tool name, with unique hook IDs. Complete batches the validator
+rejected are ignored. Mixed or unmatched batches are rejected whole, never
+forwarded as a subset. An unfinished or unrefused client step fails isolation.
+After a denial, nonblank streamed text rejects the attempt.
+
+**Native agent file.** Native runs add a `toolSummary` prompt to the agent file
+and strip that argument from returned calls. A function declaring `toolSummary`
+directly in `parameters.properties` routes to the text bridge. The
+pre-invocation stop happens only after a client call has been captured, so a
+validator-only rejection can recover within the same run.

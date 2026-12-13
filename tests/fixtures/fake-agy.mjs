@@ -71,20 +71,52 @@ function trimArgs(v) {
 
 const WEATHER = { name: 'get_weather', args: { city: 'Lisbon' } }
 
-/** What a native turn does, by the prompt's last line; null for none. */
+/** agy's argument validator message for a call that lacks toolSummary. */
+const REJECTED = "invalid arguments:\n- missing property 'toolSummary'"
+
+/** N file_write calls carrying the full long arguments; `extra` adds per-call options. */
+const writes = (n, extra = {}) =>
+  Array.from({ length: n }, (_, k) => ({ name: 'file_write', args: { filePath: `notes/${k + 1}.md`, content: LONG }, ...extra }))
+
+/**
+ * What a native turn does, by the prompt's last line; null for none.
+ *
+ * A script is a list of model invocations. Each invocation has:
+ *  - text       the response text delta (the response step is emitted either way)
+ *  - internal   the name of an agy-internal tool run first (hooked, not mcp_c_ prefixed)
+ *  - calls      the client tool calls, each with optional per-call options:
+ *      hook (false = no PreToolUse hook), endState, reject (validator-rejected, no hook),
+ *      error (custom error message, use with hook:false), hookStepIdx (number, or 'prev'
+ *      for the previous hook's index), callId, hookName, noHookIndex, noStreamIndex
+ *  - extraStep  an unmatched tool step without a hook
+ *  - reach, badLog, after   side effects and a malformed late response after the tools
+ */
 function nativeScript(text) {
   const probe = /^Call the tool otterly_probe once, with its value argument set to exactly (\S+?)\./.exec(text)
-  if (probe) return { calls: [{ name: 'otterly_probe', args: { value: probe[1] } }] }
+  if (probe) return { invocations: [{ calls: [{ name: 'otterly_probe', args: { value: probe[1] } }] }] }
   switch (text.split('\n').at(-1)) {
-    case 'NATIVE_ONE': return { text: 'Checking the weather.', calls: [WEATHER] }
-    case 'NATIVE_MANY': return { calls: [WEATHER, { name: 'file_write', args: { filePath: 'notes/a.md', content: LONG } }] }
-    case 'NATIVE_NONE': return { text: 'No tool needed.', calls: [] }
-    case 'NATIVE_MISMATCH': return { calls: [WEATHER], extraStep: 'file_write' }
-    case 'NATIVE_TEXT_AFTER': return { calls: [WEATHER], after: 'Late text.' }
-    case 'NATIVE_BAD_LOG': return { calls: [WEATHER], badLog: true }
-    case 'NATIVE_REACH': return { calls: [WEATHER], reach: true }
-    case 'NATIVE_NOT_DENIED': return { calls: [WEATHER], endState: 'DONE' }
-    case 'NATIVE_INTERNAL': return { internal: 'manage_task', text: 'Done without tools.', calls: [] }
+    case 'NATIVE_ONE': return { invocations: [{ text: 'Checking the weather.', calls: [WEATHER] }] }
+    case 'NATIVE_MANY': return { invocations: [{ calls: [WEATHER, { name: 'file_write', args: { filePath: 'notes/a.md', content: LONG } }] }] }
+    case 'NATIVE_NONE': return { invocations: [{ text: 'No tool needed.', calls: [] }] }
+    case 'NATIVE_MISMATCH': return { invocations: [{ calls: [WEATHER], extraStep: 'file_write' }] }
+    case 'NATIVE_TEXT_AFTER': return { invocations: [{ calls: [WEATHER], after: 'Late text.' }] }
+    case 'NATIVE_BAD_LOG': return { invocations: [{ calls: [WEATHER], badLog: true }] }
+    case 'NATIVE_REACH': return { invocations: [{ calls: [WEATHER], reach: true }] }
+    case 'NATIVE_NOT_DENIED': return { invocations: [{ calls: [{ ...WEATHER, endState: 'DONE' }] }] }
+    case 'NATIVE_INTERNAL': return { invocations: [{ internal: 'manage_task', calls: [] }, { text: 'Done without tools.', calls: [] }] }
+    case 'NATIVE_REJECT_FOUR': return { invocations: [{ calls: writes(4, { reject: true }) }, { calls: writes(4) }] }
+    case 'NATIVE_REJECT_FIVE': return { invocations: [{ calls: writes(5, { reject: true }) }, { calls: writes(5) }] }
+    case 'NATIVE_REJECT_WITH_TEXT':
+      return { invocations: [{ calls: writes(4, { reject: true }) }, { text: 'Retrying with summaries.', calls: writes(4) }] }
+    case 'NATIVE_MIXED_BATCH': return { invocations: [{ calls: [WEATHER, { ...WEATHER, reject: true }] }] }
+    case 'NATIVE_UNMATCHED_ERROR': return { invocations: [{ calls: [{ ...WEATHER, hook: false, error: 'unexpected tool error' }] }] }
+    case 'NATIVE_BAD_STEP_IDX': return { invocations: [{ calls: [{ ...WEATHER, hookStepIdx: 999 }] }] }
+    case 'NATIVE_DUP_STEP_IDX': return { invocations: [{ calls: [WEATHER, { ...WEATHER, hookStepIdx: 'prev' }] }] }
+    case 'NATIVE_DUP_CALL_ID':
+      return { invocations: [{ calls: [{ ...WEATHER, callId: `call_${pid}_dup` }, { ...WEATHER, callId: `call_${pid}_dup` }] }] }
+    case 'NATIVE_MISSING_STEP_INDEX': return { invocations: [{ calls: [{ ...WEATHER, noStreamIndex: true }] }] }
+    case 'NATIVE_MISSING_HOOK_INDEX': return { invocations: [{ calls: [{ ...WEATHER, noHookIndex: true }] }] }
+    case 'NATIVE_HOOK_NAME_MISMATCH': return { invocations: [{ calls: [{ ...WEATHER, hookName: 'mcp_c_file_write' }] }] }
     default: return null
   }
 }
@@ -182,54 +214,82 @@ function runStream() {
   function nativeTurn(text) {
     const script = nativeScript(text)
     if (!script) return false
-    runHook('PreInvocation', { invocationNum: 0 })
     let step = 1
+    let lastHookIdx
+
+    /** One indexed agent_response step: an ACTIVE text delta when there is text, then DONE. */
     const say = (t) => {
-      emit({ event: 'step_update', step_update: { step_index: step, step_type: 'agent_response', state: 'ACTIVE', text_delta: t } })
-      emit({ event: 'step_update', step_update: { step_index: step++, step_type: 'agent_response', state: 'DONE', usage: turnUsage } })
+      const index = step++
+      if (t) emit({ event: 'step_update', step_update: { step_index: index, step_type: 'agent_response', state: 'ACTIVE', text_delta: t } })
+      emit({ event: 'step_update', step_update: { step_index: index, step_type: 'agent_response', state: 'DONE', usage: turnUsage } })
     }
-    const toolStep = (name, args, { hook = true, endState = 'ERROR' } = {}) => {
+
+    /** One tool step: ACTIVE, the PreToolUse hook (unless skipped or rejected), then its end state. */
+    const toolStep = (name, args, o = {}) => {
+      const { hook = true, endState = 'ERROR' } = o
       const index = step++
       const shown = trimArgs(args)
-      emit({ event: 'step_update', step_update: { step_index: index, step_type: 'tool', state: 'ACTIVE', tool_name: name, tool_info: { name, parameters: shown } } })
-      let reason = 'no hook ran'
-      if (hook) {
-        const out = runHook('PreToolUse', {
-          stepIdx: index,
-          toolCall: { args: { ...args, toolSummary: `Summary of ${name}` }, id: `call_${pid}_${index}`, name },
-        })
-        if (out.decision === 'deny') reason = out.reason
+      const at = o.noStreamIndex ? {} : { step_index: index }
+      emit({ event: 'step_update', step_update: { ...at, step_type: 'tool', state: 'ACTIVE', tool_name: name, tool_info: { name, parameters: shown } } })
+      let message
+      if (o.reject) {
+        message = REJECTED
+      } else if (o.error) {
+        message = o.error
+      } else {
+        let reason = 'no hook ran'
+        if (hook) {
+          const hookIdx = o.hookStepIdx === 'prev' ? lastHookIdx : (o.hookStepIdx ?? index)
+          lastHookIdx = hookIdx
+          const out = runHook('PreToolUse', {
+            ...(o.noHookIndex ? {} : { stepIdx: hookIdx }),
+            toolCall: { args: { ...args, toolSummary: `Summary of ${name}` }, id: o.callId ?? `call_${pid}_${index}`, name: o.hookName ?? name },
+          })
+          if (out.decision === 'deny') reason = out.reason
+        }
+        message = `tool call denied by pre-tool hook: ${reason}`
       }
       emit({
         event: 'step_update',
         step_update: {
-          step_index: index, step_type: 'tool', state: endState, tool_name: name,
-          tool_info: { name, parameters: shown, ...(endState === 'ERROR' ? { error: { type: 'TOOL_ERROR', message: `tool call denied by pre-tool hook: ${reason}` } } : {}) },
+          ...at, step_type: 'tool', state: endState, tool_name: name,
+          tool_info: { name, parameters: shown, ...(endState === 'ERROR' ? { error: { type: 'TOOL_ERROR', message } } : {}) },
         },
       })
     }
 
-    if (script.internal) toolStep(script.internal, {})
-    if (script.text && script.calls.length > 0) say(script.text)
-    for (const call of script.calls) toolStep(`mcp_c_${call.name}`, call.args, { endState: script.endState })
-    if (script.extraStep) toolStep(`mcp_c_${script.extraStep}`, {}, { hook: false })
-    if (script.reach) appendFileSync(server.args[2], JSON.stringify({ event: 'recv', method: 'tools/call', id: 1 }) + '\n')
-    if (script.badLog) appendFileSync(hookLog, 'not json\n')
-    if (script.after) say(script.after)
-    if (script.calls.length > 0 || script.internal) {
-      const out = runHook('PreInvocation', { invocationNum: 1 })
-      log({ pid, invocation: 1, output: out })
+    /** Runs the PreInvocation hook before invocation n; false once a later one terminated the turn. */
+    const preInvocation = (n) => {
+      const out = runHook('PreInvocation', { invocationNum: n })
+      if (n === 0) return true
+      log({ pid, invocation: n, output: out })
       if (out.terminationBehavior === 'terminate') {
         result('')
+        return false
+      }
+      return true
+    }
+
+    const invocations = script.invocations
+    for (let n = 0; n < invocations.length; n++) {
+      const inv = invocations[n]
+      if (!preInvocation(n)) return true
+      say(inv.text)
+      if (inv.internal) toolStep(inv.internal, {})
+      for (const call of inv.calls) toolStep(`mcp_c_${call.name}`, call.args, call)
+      if (inv.extraStep) toolStep(`mcp_c_${inv.extraStep}`, {}, { hook: false })
+      if (inv.reach) appendFileSync(server.args[2], JSON.stringify({ event: 'recv', method: 'tools/call', id: 1 }) + '\n')
+      if (inv.badLog) appendFileSync(hookLog, 'not json\n')
+      if (inv.after) say(inv.after)
+      if (!inv.internal && inv.calls.length === 0) {
+        result(inv.text ? inv.text + '\n' : '')
         return true
       }
     }
-    if (script.text && script.calls.length === 0) {
-      say(script.text)
-      result(script.text + '\n')
-    } else {
-      result('')
-    }
+    // After the last tool-bearing invocation: a terminating hook ends the turn with no response.
+    if (!preInvocation(invocations.length)) return true
+    say()
+    result('')
     return true
   }
 

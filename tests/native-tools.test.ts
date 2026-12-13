@@ -133,11 +133,11 @@ describe("R4 history renaming", () => {
     "Previous conversation context:",
     "Weather in Paris?",
     "",
-    '[Previous assistant response]: called function(s) get_weather({"city":"Paris"})',
+    'called function(s):\n- get_weather({"city":"Paris"}) (call id call_1)',
     "",
-    "[Result of function get_weather]: Sunny",
+    "[Result of function get_weather (call id call_1)]: Sunny",
     "",
-    "[Previous assistant response]: called function(s) other_tool({})",
+    'called function(s):\n- other_tool({}) (call id call_2)',
     "",
     "---",
     "",
@@ -147,12 +147,12 @@ describe("R4 history renaming", () => {
   const renamed = openaiToClaudeInput(body, { toolName: nativeHistoryName(["get_weather"]) }).prompt;
 
   it("renders a call to the offered get_weather as mcp__c__get_weather", () => {
-    expect(renamed).toContain('[Previous assistant response]: called function(s) mcp__c__get_weather({"city":"Paris"})');
-    expect(renamed).toContain("[Result of function mcp__c__get_weather]: Sunny");
+    expect(renamed).toContain('called function(s):\n- mcp__c__get_weather({"city":"Paris"}) (call id call_1)');
+    expect(renamed).toContain("[Result of function mcp__c__get_weather (call id call_1)]: Sunny");
   });
 
   it("leaves a name that is not offered unchanged", () => {
-    expect(renamed).toContain("[Previous assistant response]: called function(s) other_tool({})");
+    expect(renamed).toContain('called function(s):\n- other_tool({}) (call id call_2)');
     expect(renamed).not.toContain("mcp__c__other_tool");
   });
 

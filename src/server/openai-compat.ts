@@ -170,19 +170,38 @@ function renderOpenAIMessages(
       }
     } else if (msg.role === "assistant") {
       // An assistant turn may be plain text or a function-call request.
+      // Text is a string verbatim, or the non-empty text parts of an array joined by newlines.
+      let text = "";
+      if (typeof msg.content === "string") {
+        text = msg.content;
+      } else if (Array.isArray(msg.content)) {
+        text = msg.content
+          .filter((part) => part && part.type === "text" && typeof part.text === "string" && part.text !== "")
+          .map((part) => part.text as string)
+          .join("\n");
+      }
       if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-        const calls = msg.tool_calls
-          .map((tc) => `${toolName(tc.function.name)}(${tc.function.arguments})`)
-          .join(", ");
-        conversationParts.push({ role: "assistant", text: `[Previous assistant response]: called function(s) ${calls}` });
+        const lines = msg.tool_calls.map((tc) => {
+          const suffix = typeof tc.id === "string" && tc.id !== "" ? ` (call id ${tc.id})` : "";
+          return `- ${toolName(tc.function.name)}(${tc.function.arguments})${suffix}`;
+        });
+        const prefix = text !== "" ? `[Previous assistant response]: ${text}\n` : "";
+        conversationParts.push({ role: "assistant", text: `${prefix}called function(s):\n${lines.join("\n")}` });
       } else {
-        const text = typeof msg.content === "string" ? msg.content : "";
         conversationParts.push({ role: "assistant", text: `[Previous assistant response]: ${text}` });
       }
     } else if (msg.role === "tool") {
       // The caller executed a function we requested and is returning its output.
       const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content ?? "");
-      const label = msg.name ? `function ${toolName(msg.name)}` : `function call ${msg.tool_call_id || ""}`.trim();
+      const mappedName = msg.name ? toolName(msg.name) : "";
+      const callId = msg.tool_call_id || "";
+      const label = msg.name && callId
+        ? `function ${mappedName} (call id ${callId})`
+        : callId
+          ? `call id ${callId}`
+          : msg.name
+            ? `function ${mappedName}`
+            : "function call";
       conversationParts.push({ role: "tool", text: `[Result of ${label}]: ${text}` });
     }
   }

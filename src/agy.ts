@@ -103,6 +103,25 @@ const SETTINGS = {
 
 const EXHAUSTION_RE = /usage limit|quota|resource.?exhausted|rate.?limit|429/i;
 
+/** Starts the error message of an agy step whose call the pre-tool hook denied. */
+const HOOK_DENIAL_PREFIX = "tool call denied by pre-tool hook: ";
+
+/** Starts the error message of an agy step whose arguments agy's own validator rejected. */
+const INVALID_ARGUMENTS_PREFIX = "invalid arguments:";
+
+/** Added to the agent file of a native run, after the system prompt. */
+const NATIVE_SUMMARY_INSTRUCTION = "Every tool call must include the toolSummary argument, a one-line summary of what the call is for.";
+
+/** One agy step for a client tool, as reconciled against the hook log. */
+interface ClientStep {
+  name: string;
+  state: string;
+  /** The model invocation the step belongs to, counted by agent_response step index. */
+  batch: number;
+  /** tool_info.error.message of the latest update; "" when none. */
+  message: string;
+}
+
 /** How long an idle session gets to exit after EOF before it is killed. */
 const GRACEFUL_EXIT_MS = 3000;
 
@@ -275,7 +294,20 @@ export function createAgyQueryFn(
         // Native client-tool mode: the run's hook files, and each step agy
         // reported for one of the client's tools, in order.
         let nativeRun: AgyNativeRun | null = null;
-        const clientSteps: Array<{ key: number | null; name: string; state: string }> = [];
+        const clientSteps = new Map<number, ClientStep>();
+        // Structural problems with client steps, reported at the result.
+        const stepProblems: string[] = [];
+        // The current invocation batch, the response step indexes that advanced
+        // it, and whether the last step was an indexless response update.
+        let batch = 0;
+        const responseIndexes = new Set<number>();
+        let lastWasIndexlessResponse = false;
+        // Set once any client step ended in a hook denial; later reply text is dropped.
+        let hookDenied = false;
+        // Set when non-blank reply text arrived after a hook denial.
+        let textAfterDenial = false;
+        // Client-tool steps with no usable step index that are still ACTIVE, by tool name.
+        const pendingIndexless = new Map<string, number>();
 
         const serverTimeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_TIMEOUT_MS;
         const timeoutMs = turns ? undefined : serverTimeoutMs + CLI_BACKSTOP_MS;
@@ -402,6 +434,7 @@ export function createAgyQueryFn(
           const agentMd =
             AGENT_HEADER +
             systemPrompt +
+            (native ? "\n\n" + NATIVE_SUMMARY_INSTRUCTION : "") +
             (reference ? "\n\n" + reference : "") +
             (history ? "\n\n# Previous conversation context\n" + history : "");
           await writeFile(join(agentDir, "agent.md"), agentMd);
@@ -547,14 +580,28 @@ export function createAgyQueryFn(
               if (!isObj(step)) throw new AgentError("UNKNOWN", "agy step_update message is malformed.");
               if (isObj(step.usage)) thinkingTokens += num(step.usage.thinking_tokens);
               const stepType = typeof step.step_type === "string" ? step.step_type : "";
+              if (stepType !== "agent_response") lastWasIndexlessResponse = false;
               if (stepType === "agent_response") {
                 const delta = step.text_delta;
-                // In a native turn the calls come last: reply text after a
-                // client tool call means the turn did not stop at its calls.
-                if (clientSteps.length > 0 && typeof delta === "string" && delta) {
-                  if (delta.trim()) {
-                    throw new AgentError("NATIVE_TURN_UNEXPECTED", "agy wrote reply text after a client tool call");
+                if (native) {
+                  // Updates sharing a step index are one model invocation; a new
+                  // index (or the first of an indexless run) starts a new batch.
+                  const respIdx = step.step_index;
+                  if (typeof respIdx === "number" && Number.isSafeInteger(respIdx) && respIdx >= 0) {
+                    if (!responseIndexes.has(respIdx)) {
+                      responseIndexes.add(respIdx);
+                      batch++;
+                    }
+                    lastWasIndexlessResponse = false;
+                  } else {
+                    if (!lastWasIndexlessResponse) batch++;
+                    lastWasIndexlessResponse = true;
                   }
+                }
+                // In a native turn the calls come last: after a hook denial all
+                // reply text is dropped, and non-blank text is reported at the result.
+                if (hookDenied && typeof delta === "string" && delta) {
+                  if (delta.trim()) textAfterDenial = true;
                   continue;
                 }
                 if (typeof delta === "string" && delta) {
@@ -576,20 +623,47 @@ export function createAgyQueryFn(
                   // A call to one of the client's tools. The hook denies it,
                   // so its step must end in ERROR; anything else may have run.
                   const state = typeof step.state === "string" ? step.state : "";
-                  const key = typeof step.step_index === "number" ? step.step_index : null;
-                  let entry = key !== null
-                    ? clientSteps.find((s) => s.key === key)
-                    : state !== "ACTIVE"
-                      ? [...clientSteps].reverse().find((s) => s.name === tool && s.state === "ACTIVE")
-                      : undefined;
-                  if (!entry) {
-                    entry = { key, name: tool, state };
-                    clientSteps.push(entry);
-                  } else {
-                    entry.state = state;
-                  }
+                  // Isolation comes first: a step that may have run is fatal.
                   if (state !== "ACTIVE" && state !== "ERROR") {
                     throw new AgentError("TOOL_ISOLATION", `agy's step for the client tool ${tool} ended ${state || "without a state"}, not refused.`);
+                  }
+                  const idx = step.step_index;
+                  const info = isObj(step.tool_info) ? step.tool_info : {};
+                  const err = isObj(info.error) ? info.error : {};
+                  const message = typeof err.message === "string" ? err.message : "";
+                  // Any client ERROR with the denial prefix, indexed or not, starts the text ban.
+                  if (state === "ERROR" && message.startsWith(HOOK_DENIAL_PREFIX)) hookDenied = true;
+                  if (typeof idx !== "number" || !Number.isSafeInteger(idx) || idx < 0) {
+                    // Rule 1 only: an unindexed ACTIVE stays pending until an unindexed ERROR of the same name.
+                    const pending = pendingIndexless.get(tool) ?? 0;
+                    if (state === "ACTIVE") {
+                      pendingIndexless.set(tool, pending + 1);
+                    } else if (pending > 1) {
+                      pendingIndexless.set(tool, pending - 1);
+                    } else if (pending === 1) {
+                      pendingIndexless.delete(tool);
+                    }
+                    stepProblems.push(`a step for the client tool ${tool} has a missing or invalid step index`);
+                    continue;
+                  }
+                  const existing = clientSteps.get(idx);
+                  if (!existing) {
+                    clientSteps.set(idx, { name: tool, state, batch, message });
+                  } else {
+                    if (existing.name !== tool) {
+                      stepProblems.push(`step index ${idx} was used for both ${existing.name} and ${tool}`);
+                    }
+                    if (existing.batch !== batch) {
+                      stepProblems.push(`step index ${idx} was used in more than one invocation batch`);
+                    }
+                    if (existing.state === "ERROR" && state === "ACTIVE") {
+                      stepProblems.push(`step index ${idx} for ${existing.name} went from ERROR back to ACTIVE`);
+                    } else if (existing.state === "ERROR" && state === "ERROR") {
+                      stepProblems.push(`step index ${idx} for ${existing.name} ended in ERROR more than once`);
+                    }
+                    // The latest update always wins, so an ACTIVE at the result still trips isolation.
+                    existing.state = state;
+                    existing.message = message;
                   }
                   continue;
                 }
@@ -638,22 +712,65 @@ export function createAgyQueryFn(
               prevCache = cumCache;
               if (nativeRun) {
                 // The calls come from the hook log, which has their full
-                // arguments; the stream's copies are trimmed. Each client tool
-                // step must match a hook record, in order and by name.
-                const open = clientSteps.find((s) => s.state !== "ERROR");
+                // arguments; the stream's copies are trimmed.
+                // Isolation first: any unfinished step may have run.
+                for (const [name, count] of pendingIndexless) {
+                  if (count > 0) {
+                    throw new AgentError("TOOL_ISOLATION", `agy's step for the client tool ${name} ended ACTIVE, not refused.`);
+                  }
+                }
+                const open = [...clientSteps.values()].find((s) => s.state !== "ERROR");
                 if (open) {
                   throw new AgentError("TOOL_ISOLATION", `agy's step for the client tool ${open.name} ended ${open.state || "without a state"}, not refused.`);
                 }
-                const read = readAgyHookCalls(nativeRun.hookLog);
-                if ("problem" in read) {
-                  throw new AgentError("NATIVE_TURN_UNEXPECTED", `the agy hook log is unusable (${read.problem})`);
+                if (textAfterDenial) {
+                  throw new AgentError("NATIVE_TURN_UNEXPECTED", "agy wrote reply text after a client tool call");
                 }
-                const calls = read.calls;
-                if (calls.length !== clientSteps.length || calls.some((c, i) => c.name !== clientSteps[i].name)) {
-                  throw new AgentError(
-                    "NATIVE_TURN_UNEXPECTED",
-                    `agy's tool steps [${clientSteps.map((s) => s.name).join(", ")}] do not match the calls its hook recorded [${calls.map((c) => c.name).join(", ")}]`,
-                  );
+                // Each reconciliation check fails fast with its own message.
+                const mismatch = (why: string): never => {
+                  throw new AgentError("NATIVE_TURN_UNEXPECTED", `agy's tool steps do not reconcile with its hook log: ${why}`);
+                };
+                if (stepProblems.length > 0) mismatch(stepProblems[0]);
+                const read = readAgyHookCalls(nativeRun.hookLog);
+                if ("problem" in read) mismatch(`the agy hook log is unusable (${read.problem})`);
+                const calls = "problem" in read ? [] : read.calls;
+                // Each hook record must be unique and match one denied client step.
+                const seenIdx = new Set<number>();
+                const seenIds = new Set<string>();
+                const matched = new Set<number>();
+                const matchedBatches = new Set<number>();
+                for (const c of calls) {
+                  if (seenIdx.has(c.stepIdx)) mismatch(`duplicate stepIdx ${c.stepIdx} in the hook log`);
+                  seenIdx.add(c.stepIdx);
+                  if (seenIds.has(c.id)) mismatch("duplicate toolCall.id in the hook log");
+                  seenIds.add(c.id);
+                  const step = clientSteps.get(c.stepIdx);
+                  if (!step) mismatch(`the hook call ${c.name} at step index ${c.stepIdx} has no matching client step`);
+                  matched.add(c.stepIdx);
+                  matchedBatches.add(step!.batch);
+                  if (step!.name !== c.name) {
+                    mismatch(`step index ${c.stepIdx} is ${step!.name} in the stream but ${c.name} in the hook log`);
+                  }
+                  if (!step!.message.startsWith(HOOK_DENIAL_PREFIX)) {
+                    mismatch(`step index ${c.stepIdx} for ${c.name} ended in an error that is not a hook denial`);
+                  }
+                }
+                // A step the hook never saw is fine only when agy's validator rejected it.
+                let rejectedByAgy = 0;
+                const rejectedBatches = new Set<number>();
+                for (const [idx, step] of clientSteps) {
+                  if (matched.has(idx)) continue;
+                  if (!step.message.startsWith(INVALID_ARGUMENTS_PREFIX)) {
+                    mismatch(`step index ${idx} for ${step.name} has no hook record and no invalid-arguments rejection`);
+                  }
+                  rejectedByAgy++;
+                  rejectedBatches.add(step.batch);
+                }
+                for (const b of rejectedBatches) {
+                  if (matchedBatches.has(b)) mismatch(`invocation batch ${b} mixes hook-denied calls with calls rejected for invalid arguments`);
+                }
+                if (rejectedByAgy > 0) {
+                  logDiag("info", { requestId: traceId, message: "agy_client_steps_rejected_by_agy", count: rejectedByAgy });
                 }
                 for (let i = 0; i < calls.length; i++) {
                   const index = i + 1;

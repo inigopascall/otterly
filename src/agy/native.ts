@@ -506,12 +506,17 @@ export interface AgyHookCall {
   name: string;
   /** The full arguments, without agy's toolSummary; {} when there were none. */
   args: unknown;
+  /** The step index agy gave the call (a safe integer >= 0). */
+  stepIdx: number;
+  /** The call's id, as agy gave it (a non-empty string). */
+  id: string;
 }
 
 /**
  * The calls to the client's tools that the PreToolUse hook recorded, in order.
  * Calls to agy's own tools are left out. A missing log holds no calls; one that
- * cannot be read, or holds a line that is not a hook record, is a problem.
+ * cannot be read, holds a line that is not a hook record, or holds a client
+ * call without a valid stepIdx or toolCall.id, is a problem.
  */
 export function readAgyHookCalls(hookLog: string): { calls: AgyHookCall[] } | { problem: string } {
   let text: string;
@@ -543,6 +548,14 @@ export function readAgyHookCalls(hookLog: string): { calls: AgyHookCall[] } | { 
     const call = isObj(input) && isObj(input.toolCall) ? input.toolCall : null;
     if (!call || typeof call.name !== "string") return { problem: `line ${n + 1} holds no tool call` };
     if (!call.name.startsWith(AGY_NATIVE_TOOL_PREFIX)) continue;
+    const stepIdx = isObj(input) ? input.stepIdx : undefined;
+    if (typeof stepIdx !== "number" || !Number.isSafeInteger(stepIdx) || stepIdx < 0) {
+      return { problem: `line ${n + 1} holds a missing or invalid stepIdx` };
+    }
+    const id = call.id;
+    if (typeof id !== "string" || id === "") {
+      return { problem: `line ${n + 1} holds a missing or invalid toolCall.id` };
+    }
     let args: unknown = call.args;
     if (args === undefined || args === null) {
       args = {};
@@ -551,7 +564,7 @@ export function readAgyHookCalls(hookLog: string): { calls: AgyHookCall[] } | { 
       delete rest.toolSummary;
       args = rest;
     }
-    calls.push({ name: call.name, args });
+    calls.push({ name: call.name, args, stepIdx, id });
   }
   return { calls };
 }
