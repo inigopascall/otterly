@@ -251,6 +251,25 @@ function runStream() {
       })
     }
 
+    if (native && text === 'NATIVE_SCHEMA_REJECTED') {
+      const toolName = JSON.parse(servedText)[0].function.name
+      emit({
+        event: 'result',
+        result: {
+          status: 'ERROR',
+          error: `agent executor error: building toolbox: tool "mcp_c_${toolName}" advertises an invalid parameter schema: "schema://schema.json#" is not valid against metaschema: jsonschema validation failed with 'https://json-schema.org/draft/2020-12/schema#'\n- at '/properties/script_name/pattern': '...' is not valid regex: error parsing regexp: invalid or unsupported Perl syntax: \`(?!\``,
+          response: '',
+          conversation_id: conversationId,
+          duration_seconds: 0,
+          num_turns: 1,
+          finished_reason: 'error',
+          usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+        },
+      })
+      process.stdin.once('end', () => { process.exitCode = 3 })
+      return
+    }
+
     if (native && nativeTurn(text)) return
 
     if (text === 'EXIT') {

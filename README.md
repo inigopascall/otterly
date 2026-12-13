@@ -36,9 +36,9 @@ The notes below describe the default Claude engine. The optional Antigravity eng
 
 **Tools and the `claude` program**
 
-- The server runs Claude with its own built-in tools disabled, and starts it without your personal Claude Code settings, CLAUDE.md files, plugins, hooks or MCP servers. These are settings of the `claude` program, not a sandbox. On the text bridge, Claude gets no MCP servers. On the native tool path, Otterly passes a placeholder MCP server whose tools do not execute, so that tool calls can be returned to your client rather than run.
+- For ordinary Claude runs, the server disables Claude's built-in tools and starts `claude` in safe mode, with empty settings sources and a strict empty MCP configuration. These are flags of the `claude` program, not a sandbox. On the text bridge, Claude gets no MCP servers. The native tool path uses separate controls: Otterly passes a placeholder MCP server whose tools do not execute, so that tool calls can be returned to your client rather than run. These controls do not apply to the agy engine.
 - Otterly uses the `claude` program installed on your machine. It looks for `claude`, then `claude-code`, on your PATH.
-- At ordinary startup, `verifyClaudeCLI()` checks that the installed CLI accepts the flags Otterly passes and that its init inventories show no tools or MCP servers. It uses no inference and does not check that you are signed in. When native tools are enabled, startup runs a separate additional probe.
+- At ordinary startup, `verifyClaudeCLI()` checks that the installed CLI accepts the flags Otterly passes and that the tool and MCP server inventories it reports at init are empty. It uses no inference and does not check that you are signed in. When native tools are enabled, startup runs a separate additional probe.
 - The library is different: when you `import` Otterly, built-in tools stay off unless you opt in explicitly, e.g. `{ tools: ["Read", "Grep"] }` or `{ tools: ["default"] }`. Permission callbacks only see the prompts that actually occur.
 - Multi-turn WebSocket sessions (`/ws`) are a separate feature from the one-shot HTTP routes.
 - A CLI test suite checks the installed `claude` against what Otterly relies on. Run it after upgrading Claude Code (see [After upgrading Claude Code](#5-after-upgrading-claude-code)).
@@ -47,7 +47,7 @@ The notes below describe the default Claude engine. The optional Antigravity eng
 
 - On the text bridge, tool calls may be streamed to the client as provisional calls while Claude writes them. The native path buffers them instead.
 - Otterly attempts a bounded repair of slightly malformed tool-call text and rejects output it recognizes as a failed tool-call intent. It does not catch every malformed text.
-- Only the Claude tool-enabled text bridge has the unexpected built-in runtime guard: on an isolated tool-enabled text bridge run, Otterly detects an unexpected built-in tool and rejects the reply. It is not an always-on guard for every endpoint.
+- On Claude’s tool-enabled text bridge, Otterly rejects the reply if Claude reports tools at init or emits a tool-use event. Native client-tool runs have separate isolation checks. Rejecting the reply does not prove nothing executed.
 - For eligible failures on a streamed reply, Otterly drops the connection so that a client such as AiderDesk can retry; the retry can start with a short notice saying what happened. For unexpected built-ins, parse failures or idle-timeout failures on this drop path, reaching the retry cap sends an in-stream error instead. Whether the request is sent again is up to the client. On the last Claude native-tool attempt stopped by a classifier refusal, Otterly instead ends with `stop` and an explanatory note.
 
 **Reasoning and keepalives**
@@ -58,7 +58,7 @@ The notes below describe the default Claude engine. The optional Antigravity eng
 **Queues, deadlines and cleanup**
 
 - A request is queued (`--queue-timeout`) only if no slot is free. After admission, the execution deadline (`--request-timeout` for non-streamed requests, `--stream-timeout` for streamed ones) signals cancellation only for one-shot OpenAI, native and Ollama requests; reused session paths do not receive it. Queue wait, execution and child idle time are separate limits. Separately, an active CLI run whose child has no stdout (or streamed stdin) activity for the idle limit (`--idle-timeout`) is stopped; a session waiting for its next input, or a Claude permission wait, is exempt.
-- Ctrl+C on the CLI server signals the child processes it tracks.
+- Ctrl+C on the CLI server sends SIGTERM to the child processes it tracks, then SIGKILL after a wait. For embedded shutdown, see [Embed the server](#embed-the-server-in-a-node-app).
 
 **Tracing**
 
@@ -125,7 +125,9 @@ What differs from Claude, and how it affects your choices:
 - **Startup uses your allowance.** Verified startup checks the `agy` binary,
   models, and quota, then makes one real model probe. When native client tools
   are enabled, it makes one additional probe. These real calls use your
-  Antigravity allowance.
+  Antigravity allowance. `verifyCli: false` skips these inference probes;
+  binary discovery is still attempted, and models are queried only if the
+  binary is found.
 - **Models come from the CLI.** Models are loaded from `agy models` at startup
   and refreshed hourly. The first parsed model is the default.
 - **Effort.** An effort suffix on the model name wins over `reasoning_effort`.
@@ -133,38 +135,49 @@ What differs from Claude, and how it affects your choices:
   long `xhigh` turn can be quiet for a while.
 - **Working directory.** Inference runs in a temporary inference workspace, not an OS
   sandbox, so `-d` is ignored for inference; `agy` uses it for usage only.
-- **System prompt.** Each run uses its own agent; your system text supplements
-  Google's. Because `agy` can silently truncate a long stdin message, Otterly
-  puts earlier OpenAI chat messages in `agent.md` after your system text and any
-  Tool reference, and sends only the latest message or consecutive trailing tool
-  results on stdin, with text-bridge instructions where applicable. This history
-  placement applies when starting a child for OpenAI chat, not on later reuse.
+- **System prompt.** Each run uses its own agent. Otterly writes the effective
+  system text to the agent file: caller-provided system text and any added
+  JSON-mode instruction, or the default system text if neither is provided.
+  Because `agy` can silently truncate a long stdin message, Otterly puts earlier
+  OpenAI chat messages in `agent.md` after the system text and any Tool reference,
+  and sends only the latest message or consecutive trailing tool results on stdin,
+  with text-bridge instructions where applicable. This history placement applies
+  when starting a child for OpenAI chat, not on later reuse.
 - **Input size.** Otterly caps each `agy` stdin message at 150,000 UTF-8 bytes.
   An oversized opening turn goes at the end of the agent-file history and stdin
   carries a short instruction to answer it; an oversized later session turn is
   rejected before it reaches the child, without rewriting the file or restarting
   the session. Later turns on a reused session do not reload earlier messages
   from the request.
-- **Tools stay off.** The full built-in tool inventory still appears at
-  initialization, even with strict permissions. Otterly's agy settings deny
-  built-in tool execution, and its checks reject a run when an unexpected
-  tool step is reported. Internal bookkeeping steps, where present, are
-  distinguished from tool steps.
+- **Tools stay off.** Initialization can still report built-in tool names as
+  present, even with strict permissions; it is not always a full inventory.
+  Otterly's agy settings deny ordinary tool calls, and its checks reject a run
+  when an unexpected tool step is reported. Internal bookkeeping steps, where
+  present, are distinguished from tool steps. This is not a sandbox.
 - **Client tools.** Native client tools are separate from the default mode, in
   which the agent is asked to expose no tools. With native mode enabled,
   eligible streamed requests use native client tools under the same
   eligibility rules as Claude, provided there is no top-level `toolSummary`
-  parameter and the tools fit Otterly's budget after shortening. Antigravity
-  may silently drop tools from oversized lists, so Otterly shortens definitions
-  and puts omitted description text and parameter notes in the Tool reference,
-  while keeping the schema constraints (not necessarily the original schema
-  bytes). A request that is not eligible is served as an ordinary request,
-  which is not always the text tool bridge.
+  parameter and the tools fit Otterly's budget after cleaning and budget fitting.
+  `agy` builds the toolbox before inference, so a rejected schema aborts setup.
+  Otterly cleans recognized unsupported Go RE2 patterns in `pattern` and
+  `patternProperties`, by an equivalent rewrite or by omitting the keyword or
+  entry; it records the original rule in the Tool reference as guidance, not
+  enforcement. Other schemas go to the CLI's own validator. Budget fitting
+  shortens descriptions and moves schema description annotations when needed.
+  This also addresses oversized tool sets that agy reportedly drops silently.
+  If tools do not fit, the request follows ordinary routing: a text bridge is
+  used when tools are non-empty and `tool_choice` is not `none`; otherwise it
+  follows the remaining ordinary routes. A recognizable toolbox rejection names
+  the offered tool in an in-stream SSE error; Otterly does not drop the response
+  for retry or fall back to text after a rejection.
 - **Conversation cleanup.** When `agy` reports the ID of a conversation that a
   run or Session created, Otterly requests deletion of that conversation
   afterwards. Resumed conversations are skipped. Otterly does not confirm that
   a deletion happened.
-- **Quota.** `GET /api/quota` reads `agy usage --json`. It reports the CLI's
+- **Quota.** `GET /api/quota` returns a cached, normalized snapshot derived
+  from `agy usage --json`; refreshes are shared, and an API read does not
+  always run the CLI. It reports the CLI's
   quota groups and includes the usual window aliases only where available.
   A run reporting exhaustion or an exhausted active bucket in the primary group
   can put HTTP inference on hold. The hold ends at the reset, a short fallback
@@ -206,7 +219,10 @@ otterly serve --host 127.0.0.1                       # uses the default scratch 
 
 With no `-d`, otterly uses a scratch directory named `otterly-scratch` under your
 system temp folder, creating it if it is absent. It is the default Claude working
-directory; WebSocket session options can override it. Otterly never empties it.
+directory. A new WebSocket session, or a new native HTTP `/api/run` or
+`/api/stream` request, can override it with `options.cwd`; reused sessions keep
+their existing settings. Otterly never empties it. The Antigravity engine is
+separate (see its section above).
 
 ### 3. Start the server
 
@@ -242,9 +258,10 @@ pnpm run test:cli
 
 It checks representative flags Otterly passes, then makes live calls on your
 account. It includes a native client-tool round trip through the HTTP API.
-`TESTED_CLAUDE_CLI_VERSION` in `src/engine.ts` names the version the
-suite last passed on, and startup warns when the installed version differs. If
-the suite passes, update that constant. If it fails, go back to the previous
+`TESTED_CLAUDE_CLI_VERSION` in `src/engine.ts` is the declared version
+baseline; startup compares the parsed installed version with it and warns when
+they differ. Maintainers update the declaration only after the relevant live
+suite passes; the constant alone is not proof. If the suite fails, go back to the previous
 Claude Code version and open an issue with the failing output, with any secrets
 removed.
 
@@ -426,11 +443,13 @@ To use otterly from a coding tool, add it as a custom OpenAI Chat Completions pr
 
 **Protected requests:** when `OTTERLY_API_KEY` is set, use it as the client's API key; the client then sends `Authorization: Bearer <key>`. Only the protocol subset Otterly implements is available.
 
+The examples below use a Claude model ID. With the agy engine, substitute a server ID from `GET /v1/models`.
+
 **Aider**
 
 ```bash
 export OPENAI_API_BASE=http://127.0.0.1:11435/v1
-export OPENAI_API_KEY=unused
+export OPENAI_API_KEY=unused   # placeholder; works only when OTTERLY_API_KEY is unset
 aider --model openai/claude-sonnet-5-5
 ```
 
@@ -442,7 +461,7 @@ models:
     provider: openai
     model: claude-sonnet-5-5
     apiBase: http://127.0.0.1:11435/v1
-    apiKey: unused
+    apiKey: unused   # placeholder; works only when OTTERLY_API_KEY is unset
 ```
 
 **Cline:** choose the *OpenAI Compatible* provider, set Base URL to `http://127.0.0.1:11435/v1`, set the API key, and set Model ID to one found in `GET /v1/models`, for example `claude-sonnet-5-5`.
@@ -560,9 +579,12 @@ curl http://127.0.0.1:11435/api/tags
 
 # Ollama-style chat (NDJSON stream by default)
 curl http://127.0.0.1:11435/api/chat -d '{
+  "model": "claude-sonnet-5-5",
   "messages": [{ "role": "user", "content": "Write a haiku about otters" }]
 }'
 ```
+
+`claude-sonnet-5-5` is an ID from the Claude catalogue. With the agy engine, choose an ID from that server's `/api/tags` instead, so the model does not depend on route or engine defaults.
 
 Both NDJSON streaming and non-streaming responses are supported. Tools that read `OLLAMA_HOST` can be pointed at `http://127.0.0.1:11435`. Which discovery calls are made depends on the client. The model metadata Otterly returns is advertised for compatibility; it is not a promise of any tool feature. The Ollama-style POST example requires `OTTERLY_API_KEY` as a Bearer token when configured.
 
@@ -594,7 +616,7 @@ console.log(res.choices[0].message.tool_calls ?? res.choices[0].message.content)
 // { name: "get_weather", arguments: '{"city":"Paris"}' }
 ```
 
-To force a named tool choice, add `tool_choice: { type: "function", function: { name: "get_weather" } }` to the request. This selects that function in the text-bridge instruction.
+To instruct the model to call a specific offered function, add `tool_choice: { type: "function", function: { name: "get_weather" } }` to the request. The text bridge names that function in the prompt; it does not enforce a call.
 
 ## Embed the server in a Node app
 
@@ -619,7 +641,7 @@ const handle = await startApiServer({
 await handle.shutdown(10_000);
 ```
 
-`otterly serve` uses this same server. `shutdown` waits up to the given number of milliseconds for in-flight HTTP requests to finish, then cleans up, whether or not they have.
+`otterly serve` uses this same server. `shutdown` closes the HTTP and WebSocket listeners, waits up to the given number of milliseconds for admitted HTTP work, then cleans up server state. Queued HTTP requests and WebSocket sessions are not counted, and it does not force all connections closed.
 
 ---
 
@@ -633,7 +655,7 @@ await handle.shutdown(10_000);
 | `POST /api/generate` | Ollama | Ollama-style completion (NDJSON stream) |
 | `GET /api/tags` | Ollama | Model discovery for Ollama-style tools |
 | `POST /api/show` | Ollama | Model metadata advertised for Ollama compatibility (not a tool feature promise) |
-| `POST /api/run` | JSON | Native one-shot; the result has the CLI-reported cost and observed tools, and may use a session |
+| `POST /api/run` | JSON | Native run or session turn; returns observed tools and cost. Claude cost is CLI-reported when available; Antigravity returns 0, not a billing figure. |
 | `POST /api/stream` | NDJSON | Streaming with rich events |
 | `WS /ws` | WebSocket | Multi-turn sessions; not durable across restarts |
 | `GET /dashboard` | HTML | Recorded usage, latency, recent runs, tool usage |
@@ -647,12 +669,12 @@ For an oversized later Antigravity session turn, `/v1/chat/completions` and `/ap
 
 Other behavior:
 
-- **Concurrency control.** A request queue protects admitted HTTP requests (not WebSocket sessions).
+- **Concurrency control.** A request queue limits admitted HTTP concurrency and bounds how many requests wait; it does not apply to WebSocket sessions.
 - **Rate limiting.** A token bucket (`--rate-limit`) applies to inference POSTs, though not exclusively: unmatched POST paths go through the same pipeline. It is keyed on the peer address by default. `X-Forwarded-For` is used only when you opt in with `OTTERLY_TRUST_PROXY=1` (or `trustProxy: true` on `startApiServer()`), and then only behind a proxy that controls the first header address.
-- **Circuit breaker.** Stops starting runs after repeated engine failures.
-- **Auth.** When `OTTERLY_API_KEY` is set, protected routes require the key; send it as `Authorization: Bearer <key>`. The `/ws` upgrade requires it as a Bearer header or an encoded `api_key` query parameter (the browser playground uses the key you type). Discovery, status and metrics routes do not require it; there is no blanket authentication.
+- **Circuit breaker.** After repeated qualifying failures (network, rate-limit or uncoded), it stops HTTP admission, then allows a probe after the cooldown. It is not a blanket engine stop.
+- **Auth.** See [Setup](#setup) for the key and the `/ws` upgrade. Discovery, status and metrics routes do not require it; there is no blanket authentication.
 - **Turn limit.** When supplied to `/api/run` or `/api/stream`, `options.maxTurns` must be a positive safe integer; an invalid value gets HTTP 400 before the engine runs. WebSocket chat creation forwards the validated `maxTurns`, and reused sessions keep their options. The `agy` adapter has no `maxTurns` flag of its own, so this is not vendor-enforced there.
-- **Graceful shutdown.** A bounded shutdown on exit.
+- **Graceful shutdown.** See [Embed the server](#embed-the-server-in-a-node-app).
 - **CORS.** CORS headers are sent; CORS is not authentication.
 
 ---
@@ -678,7 +700,7 @@ otterly serve --host 127.0.0.1 --port 11435 --dir ./project --max-concurrent 3
 
 `OTTERLY_REQUEST_TIMEOUT`, `OTTERLY_STREAM_TIMEOUT`, and `OTTERLY_IDLE_TIMEOUT` set the timeout defaults; the corresponding flags take precedence. These variables, and `OTTERLY_TRUST_PROXY`, are read by the CLI; when embedding, pass the corresponding options explicitly. For an admitted one-shot OpenAI, native or Ollama request, the deadline signals cancellation; reused session paths do not receive it. A deadline hit on a one-shot buffered native or Ollama request returns HTTP 504; a one-shot streamed NDJSON response ends with an error and no success final. The queue timeout applies while no slot is free, before execution.
 
-Programmatic options on `startApiServer()` are defined in `src/server/index.ts` and mirror the flags. Timeouts there are in **milliseconds** (`requestTimeoutMs`, `streamTimeoutMs`, `queueTimeoutMs`, `idleTimeoutMs`). Other options include `engine` (`"claude"` by default, or `"agy"`), `nativeTools`, and `verifyCli` (default `true`; `false` skips verification of the selected CLI, but for agy, binary and model discovery are still attempted).
+Programmatic options on `startApiServer()` are defined in `src/server/index.ts` and mirror the flags. Timeouts there are in **milliseconds** (`requestTimeoutMs`, `streamTimeoutMs`, `queueTimeoutMs`, `idleTimeoutMs`). Other options include `engine` (`"claude"` by default, or `"agy"`), `nativeTools`, and `verifyCli` (default `true`; `false` skips verification of the selected CLI and, for agy, its startup inference probes; see [Setup](#alternative-use-the-antigravity-engine)).
 
 Environment controls: `OTTERLY_ENGINE=agy` selects Antigravity for the CLI server, `OTTERLY_AGY_BIN` overrides the `agy` binary, `OTTERLY_NATIVE_TOOLS=1` enables native tools for the CLI server, `OTTERLY_NATIVE_TOOLS=0` disables them, and `OTTERLY_API_KEY` requires the key on protected routes; send it as `Authorization: Bearer <key>`.
 

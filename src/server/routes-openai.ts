@@ -15,7 +15,7 @@ import { metrics } from "./metrics.js";
 import { getDefaultModel } from "./models.js";
 import { makeEngine } from "./engine-factory.js";
 import { getAgyQueryFn } from "../agy/server.js";
-import { AgyStdinLimitError, agyPrompt } from "../agy.js";
+import { AgyStdinLimitError, AgyToolSchemaRejectedError, agyPrompt } from "../agy.js";
 import { AGY_NATIVE_TOOL_PREFIX, agyNativeToolsIneligible } from "../agy/native.js";
 import {
   openaiToClaudeInput,
@@ -1056,6 +1056,18 @@ async function handleNativeToolStream(
       }
       if (abortController.signal.aborted) throw new Error("Aborted");
     } catch (err) {
+      if (agy && err instanceof AgyToolSchemaRejectedError && !abortController.signal.aborted) {
+        const status = 502;
+        log("warn", { requestId, message: "agy_tool_schema_rejected", tool: err.tool });
+        metrics.record({
+          ts: Date.now(), endpoint: "chat", status,
+          durationMs: Date.now() - startedAt,
+          cost: 0, inputTokens: 0, outputTokens: 0, toolCalls: 0,
+          error: err.message,
+        });
+        await out.fail(err.message, openaiErrorBody(status, "").error.type, status);
+        return;
+      }
       if (err instanceof AgentError && err.code === "TOOL_ISOLATION") {
         log("error", { requestId, message: "native_tool_isolation_failed", error: err.message });
       }

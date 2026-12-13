@@ -155,6 +155,13 @@ export class AgyStdinLimitError extends Error {
   }
 }
 
+export class AgyToolSchemaRejectedError extends AgentError {
+  constructor(public readonly tool: string, original: Error) {
+    super("UNKNOWN", `The Antigravity CLI rejected the schema for tool ${JSON.stringify(tool)}.`, original);
+    this.name = "AgyToolSchemaRejectedError";
+  }
+}
+
 /** Throw AgyStdinLimitError when text is over the stdin message cap. */
 function assertAgyStdinMessageSize(text: string): void {
   const bytes = Buffer.byteLength(text, "utf8");
@@ -600,6 +607,13 @@ export function createAgyQueryFn(
               if (status !== "SUCCESS") {
                 const text = typeof res.error === "string" && res.error ? res.error : `agy stopped: ${status}`;
                 feed.end();
+                if (native) {
+                  const rejected = /^agent executor error: building toolbox: tool "(mcp_c_[A-Za-z0-9_-]+)" advertises an invalid parameter schema:/.exec(text);
+                  if (rejected) {
+                    const tool = rejected[1].slice(AGY_NATIVE_TOOL_PREFIX.length);
+                    if (native.toolNames.includes(tool)) throw new AgyToolSchemaRejectedError(tool, new Error(text));
+                  }
+                }
                 if (EXHAUSTION_RE.test(text)) {
                   try { defaults.onExhaustion?.(); } catch { /* observers must not break the run */ }
                   throw new CliUsageLimitError(text, "Antigravity");

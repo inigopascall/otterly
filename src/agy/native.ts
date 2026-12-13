@@ -9,14 +9,18 @@
 // from the hook log, never from agy's stream, which trims long argument values.
 //
 // agy drops tool definitions without any signal once their total size passes a
-// budget, so the offered tools are fitted under a cap first (fitAgyTools).
-// Every tool shortened to fit gets an entry in the agent file holding only what
-// was left out: the rest of its description and the removed parameter notes.
+// budget, so the offered tools are made compatible and fitted under a cap first
+// (fitAgyTools). Each parameter schema is cleaned for agy's Go regexp engine
+// (cleanAgySchema), then shortened further if needed. Every tool changed by
+// either step gets an entry in the agent file holding only what was left out or
+// changed: the rest of its description, the schema compatibility notes and the
+// removed parameter notes.
 
 import { readFileSync } from "fs";
 import { mkdir, writeFile } from "fs/promises";
 import { join } from "path";
 import { AgentError } from "../errors.js";
+import { cleanAgySchema } from "./schema.js";
 import { NATIVE_SERVER_NAME, nativeToolsIneligible } from "../server/native-tools.js";
 import type { OpenAIChatRequest } from "../server/openai-compat.js";
 
@@ -75,8 +79,10 @@ function definitions(tools: unknown[]): AgyToolDefinition[] | null {
     if (!isObj(tool) || !isObj(tool.function) || typeof tool.function.name !== "string") return null;
     const fn = tool.function;
     out.push({
+      ...tool,
       type: "function",
       function: {
+        ...fn,
         name: fn.name as string,
         description: typeof fn.description === "string" ? fn.description : "",
         parameters: fn.parameters || { type: "object", properties: {} },
@@ -156,13 +162,13 @@ export function stripSchemaDescriptions(schema: unknown): unknown {
 const REFERENCE_HEADER = [
   "# Tool reference",
   "",
-  "Some of your tool definitions were shortened to fit. Each entry below holds only what was left out of one tool. " +
+  "Some of your tool definitions were adapted for schema compatibility and shortened to fit. Each entry below holds only what was changed or left out of one tool. " +
     "\"Description continues\" is the rest of the description, which resumes exactly where the shortened one stops. " +
-    "Each line starting with \"-\" is a parameter note that was removed: a JSON Pointer (RFC 6901) into the tool's parameter schema, " +
+    "Each line starting with \"-\" is a parameter note: a JSON Pointer (RFC 6901) into the tool's parameter schema, " +
     "then the note's text as a JSON string. Read each remaining description and parameter note as part of the corresponding tool.",
 ].join("\n");
 
-/** The reference entry of one altered tool: the description suffix cut off, if any, and the removed parameter notes. */
+/** The reference entry of one altered tool: the description suffix cut off, if any, and its parameter notes (schema compatibility notes, then removed annotations). */
 function referenceEntry(name: string, suffix: string, removed: RemovedAnnotation[]): string {
   const parts = [`## ${AGY_NATIVE_TOOL_PREFIX}${name}`];
   if (suffix) parts.push(`Description continues: ${suffix}`);
@@ -192,8 +198,11 @@ export function fitAgyTools(tools: unknown[], cap = AGY_TOOL_BUDGET_BYTES): Fitt
   const pointerChars = Array.from(AGY_CUT_POINTER).length;
   const nameBytes = defs.map((d) => bytes(AGY_NATIVE_TOOL_PREFIX + d.function.name));
   const chars = defs.map((d) => Array.from(d.function.description));
-  const fullSchemaBytes = defs.map((d) => bytes(JSON.stringify(d.function.parameters)));
-  const strippedSchemas = defs.map((d) => stripSchemaDescriptions(d.function.parameters));
+  const originalBytes = agyToolBytes(defs);
+  // Each parameter schema is made compatible with agy's regexp engine first.
+  const cleaned = defs.map((d) => cleanAgySchema(d.function.parameters));
+  const fullSchemaBytes = cleaned.map((c) => bytes(JSON.stringify(c.schema)));
+  const strippedSchemas = cleaned.map((c) => stripSchemaDescriptions(c.schema));
   const strippedSchemaBytes = strippedSchemas.map((s) => bytes(JSON.stringify(s)));
   const stripped = new Set<number>();
 
@@ -218,9 +227,9 @@ export function fitAgyTools(tools: unknown[], cap = AGY_TOOL_BUDGET_BYTES): Fitt
     return lo;
   };
 
-  const bytesBefore = total(null);
+  const bytesBefore = originalBytes;
   let level: number | null = null;
-  if (bytesBefore > cap) {
+  if (total(null) > cap) {
     let found = search();
     if (found === undefined) {
       const order = defs
@@ -257,11 +266,12 @@ export function fitAgyTools(tools: unknown[], cap = AGY_TOOL_BUDGET_BYTES): Fitt
     }
     // Only a tool whose schema notes are stripped has its annotations collected.
     const removed: RemovedAnnotation[] = [];
-    const parameters = stripped.has(i) ? walkSchema(def.function.parameters, [], removed) : def.function.parameters;
-    out.push({ type: "function", function: { name: def.function.name, description, parameters } });
-    if (suffix || stripped.has(i)) {
+    const parameters = stripped.has(i) ? walkSchema(cleaned[i].schema, [], removed) : cleaned[i].schema;
+    out.push({ ...def, function: { ...def.function, description, parameters } });
+    const notes: RemovedAnnotation[] = [...cleaned[i].notes, ...removed];
+    if (suffix || stripped.has(i) || notes.length > 0) {
       altered.push(def.function.name);
-      entries.push(referenceEntry(def.function.name, suffix, removed));
+      entries.push(referenceEntry(def.function.name, suffix, notes));
     }
   });
   return {

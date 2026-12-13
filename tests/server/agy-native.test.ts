@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startApiServer, type ApiServerHandle } from "../../src/server/index.js";
 import { createAgyQueryFn } from "../../src/agy.js";
+import { CircuitBreaker } from "../../src/server/circuit-breaker.js";
 import {
   AGY_CUT_POINTER,
   AGY_MIN_DESCRIPTION_CHARS,
@@ -475,5 +476,28 @@ describe("native client-tool mode through /v1/chat/completions on agy", () => {
     const agent = spawns().find((s) => s.mcpConfig)!.agent as string;
     expect(agent).toContain("[Previous assistant response]: called function(s) mcp_c_get_weather(");
     expect(agent).not.toContain("[Result of function");
+  });
+
+  it("ends with an in-stream 502 naming the tool when agy rejects a tool's schema, with no retry and no breaker failure", async () => {
+    const failure = vi.spyOn(CircuitBreaker.prototype, "onFailure");
+    const written = vi.spyOn(process.stdout, "write");
+    const url = await start();
+    const response = await chat(url, "NATIVE_SCHEMA_REJECTED");
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    const out = await sse(new Response(body));
+    expect(out.error).toMatchObject({ code: 502, message: 'The Antigravity CLI rejected the schema for tool "get_weather".' });
+    expect(out.calls).toEqual([]);
+    expect(out.finish).toBeUndefined();
+    expect(body).toContain("data: [DONE]");
+    // One spawn: the request was neither retried nor dropped for a retry.
+    expect(spawns()).toHaveLength(1);
+    expect(failure).not.toHaveBeenCalled();
+    const lines = written.mock.calls
+      .map((c) => String(c[0]))
+      .flatMap((s) => s.split("\n"))
+      .filter((l) => l.includes("agy_tool_schema_rejected"));
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toMatchObject({ level: "warn", message: "agy_tool_schema_rejected", tool: "get_weather" });
   });
 });

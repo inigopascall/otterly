@@ -70,13 +70,12 @@ describe("CLI --version and --help", () => {
 });
 
 describe("trace pruning", () => {
-  const scratchBase = "/home/inigo/shared/scratch/2026-12-12-otterly-defect-fixes/";
   const savedTraceDir = process.env.OTTERLY_TRACE_DIR;
   let root = "";
 
   beforeEach(() => {
     // A unique disposable root; only this mkdtemp-created directory is ever deleted.
-    root = mkdtempSync(join(scratchBase, "trace-prune-"));
+    root = mkdtempSync(join(tmpdir(), "otterly-trace-prune-"));
   });
 
   afterEach(() => {
